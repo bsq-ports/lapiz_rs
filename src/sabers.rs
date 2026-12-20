@@ -2,106 +2,141 @@
 
 use std::ptr::{self, NonNull};
 
+use libil2cpp::{Gc, Il2CppObject, RefType, Type};
+
 use crate::{
-    Result, callback,
+    Result, callback, class,
     error::{check, check_ptr},
-    lapiz_raw::{self as raw, Il2CppClass, LapizDiContainer, LapizSaberModelController},
+    lapiz_raw as raw,
+    zenject::DiContainer,
 };
 
-/// A saber model registration: Lapiz's `SaberModelRegistrationWrapper`.
+const NAMESPACE: &str = "";
+const SABER_MODEL_CONTROLLER: &str = "SaberModelController";
+
+fn saber_model<T: Type>() -> Result<*mut libil2cpp::Il2CppClass> {
+    class::require_subclass::<T>(NAMESPACE, SABER_MODEL_CONTROLLER)
+}
+
+fn prefab<T: RefType>(prefab: &mut T) -> Result<*mut raw::LapizSaberModelController> {
+    saber_model::<T>()?;
+    Ok(ptr::from_mut(prefab).cast())
+}
+
+/// A bound saber model registration: Lapiz's `SaberModelRegistrationWrapper`.
 ///
-/// Lapiz's `SaberModelProvider` picks the bound registration with the highest
-/// priority and uses it for new saber models. Every constructor validates its
-/// input the way Lapiz does and returns its error on failure.
+/// Lapiz's `SaberModelProvider` uses the bound registration with the highest
+/// priority for new saber models. Each constructor creates the registration
+/// and binds it into `container` in one step; call it from an install callback
+/// at a player [`Location`](crate::Location), such as
+/// [`Location::PLAYER`](crate::Location::PLAYER).
 ///
-/// The registration is a managed il2cpp object. Bind it with
-/// [`bind`](Self::bind) in the same install callback that created it (usually
-/// at [`Location::PLAYER`](crate::Location::PLAYER)), before the garbage
-/// collector can reclaim it.
+/// Model types must derive from `SaberModelController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SaberModelRegistration(NonNull<raw::LapizSaberModelRegistrationWrapper>);
 
 impl SaberModelRegistration {
-    /// Instantiates `ty`, a `SaberModelController` subclass, for both hands.
+    /// Instantiates `T` for both hands.
     ///
-    /// # Safety
-    /// `ty` must be a valid `Il2CppClass*`.
-    pub unsafe fn from_type(ty: *const Il2CppClass, priority: i32) -> Result<Self> {
-        unsafe { Self::from_types(ty, ptr::null(), priority) }
+    /// # Panics
+    /// If `T`'s class cannot be found.
+    pub fn from_type<T: Type>(container: &mut DiContainer, priority: i32) -> Result<Self> {
+        let ty = saber_model::<T>()?;
+        Self::bind(container, unsafe { raw::lapiz_saber_model_registration_from_type(ty, ptr::null(), priority) })
     }
 
-    /// Instantiates `left` for the left hand and `right` for the right. A null
-    /// `right` uses `left` for both.
+    /// Instantiates `L` for the left hand and `R` for the right.
     ///
-    /// # Safety
-    /// `left` must be a valid `Il2CppClass*`, `right` null or valid.
-    pub unsafe fn from_types(left: *const Il2CppClass, right: *const Il2CppClass, priority: i32) -> Result<Self> {
-        check_ptr(unsafe { raw::lapiz_saber_model_registration_from_type(left, right, priority) }).map(Self)
+    /// # Panics
+    /// If either class cannot be found.
+    pub fn from_types<L: Type, R: Type>(container: &mut DiContainer, priority: i32) -> Result<Self> {
+        let (left, right) = (saber_model::<L>()?, saber_model::<R>()?);
+        Self::bind(container, unsafe { raw::lapiz_saber_model_registration_from_type(left, right, priority) })
     }
 
     /// Clones `prefab` for both hands.
     ///
-    /// # Safety
-    /// `prefab` must be a valid `SaberModelController*`.
-    pub unsafe fn from_prefab(prefab: *mut LapizSaberModelController, priority: i32) -> Result<Self> {
-        unsafe { Self::from_prefabs(prefab, ptr::null_mut(), priority) }
+    /// # Panics
+    /// If `T`'s class cannot be found.
+    pub fn from_prefab<T: RefType>(container: &mut DiContainer, prefab: &mut T, priority: i32) -> Result<Self> {
+        let model = self::prefab(prefab)?;
+        Self::bind(container, unsafe {
+            raw::lapiz_saber_model_registration_from_prefab(model, ptr::null_mut(), priority)
+        })
     }
 
-    /// Clones `left` for the left hand and `right` for the right. A null
-    /// `right` uses `left` for both.
+    /// Clones `left` for the left hand and `right` for the right.
     ///
-    /// # Safety
-    /// `left` must be a valid `SaberModelController*`, `right` null or valid.
-    pub unsafe fn from_prefabs(
-        left: *mut LapizSaberModelController,
-        right: *mut LapizSaberModelController,
+    /// # Panics
+    /// If either class cannot be found.
+    pub fn from_prefabs<L: RefType, R: RefType>(
+        container: &mut DiContainer,
+        left: &mut L,
+        right: &mut R,
         priority: i32,
     ) -> Result<Self> {
-        check_ptr(unsafe { raw::lapiz_saber_model_registration_from_prefab(left, right, priority) }).map(Self)
+        let (left, right) = (prefab(left)?, prefab(right)?);
+        Self::bind(container, unsafe { raw::lapiz_saber_model_registration_from_prefab(left, right, priority) })
     }
 
     /// Calls `factory` to build the model for both hands.
-    pub fn from_factory<F>(factory: F, priority: i32) -> Result<Self>
+    ///
+    /// # Panics
+    /// If `T`'s class cannot be found.
+    pub fn from_factory<T, F>(container: &mut DiContainer, factory: F, priority: i32) -> Result<Self>
     where
-        F: Fn() -> *mut LapizSaberModelController + Send + Sync + 'static,
+        T: RefType,
+        F: Fn() -> Gc<T> + Send + Sync + 'static,
     {
-        check_ptr(unsafe {
+        saber_model::<T>()?;
+        Self::bind(container, unsafe {
             raw::lapiz_saber_model_registration_from_factory(
-                callback::saber_factory(factory),
+                callback::saber_factory::<T, F>(factory),
                 callback::no_saber_factory(),
                 priority,
             )
         })
-        .map(Self)
     }
 
     /// Calls `left` and `right` to build each hand's model.
-    pub fn from_factories<L, R>(left: L, right: R, priority: i32) -> Result<Self>
+    ///
+    /// # Panics
+    /// If either class cannot be found.
+    pub fn from_factories<L, R, FL, FR>(container: &mut DiContainer, left: FL, right: FR, priority: i32) -> Result<Self>
     where
-        L: Fn() -> *mut LapizSaberModelController + Send + Sync + 'static,
-        R: Fn() -> *mut LapizSaberModelController + Send + Sync + 'static,
+        L: RefType,
+        R: RefType,
+        FL: Fn() -> Gc<L> + Send + Sync + 'static,
+        FR: Fn() -> Gc<R> + Send + Sync + 'static,
     {
-        check_ptr(unsafe {
+        saber_model::<L>()?;
+        saber_model::<R>()?;
+        Self::bind(container, unsafe {
             raw::lapiz_saber_model_registration_from_factory(
-                callback::saber_factory(left),
-                callback::saber_factory(right),
+                callback::saber_factory::<L, FL>(left),
+                callback::saber_factory::<R, FR>(right),
                 priority,
             )
         })
-        .map(Self)
     }
 
-    /// Binds the registration into `container` so `SaberModelProvider` sees it.
-    ///
-    /// # Safety
-    /// `container` must be a valid `Zenject.DiContainer*`, and `self` must not
-    /// have been garbage collected.
-    pub unsafe fn bind(self, container: *mut LapizDiContainer) -> Result<()> {
-        check(unsafe { raw::lapiz_saber_model_registration_bind(self.as_ptr(), container) })
+    /// Binds a freshly made wrapper, so the container keeps it alive.
+    fn bind(container: &mut DiContainer, wrapper: *mut raw::LapizSaberModelRegistrationWrapper) -> Result<Self> {
+        let wrapper = check_ptr(wrapper)?;
+        check(unsafe { raw::lapiz_saber_model_registration_bind(wrapper.as_ptr(), container) })?;
+        Ok(Self(wrapper))
     }
 
     /// The underlying `SaberModelRegistrationWrapper*`.
     pub fn as_ptr(self) -> *mut raw::LapizSaberModelRegistrationWrapper {
         self.0.as_ptr()
+    }
+
+    /// The registration as an il2cpp object.
+    ///
+    /// # Safety
+    /// The container it was bound into must still be alive.
+    pub unsafe fn as_object<'a>(self) -> &'a mut Il2CppObject {
+        unsafe { &mut *self.as_ptr().cast() }
     }
 }

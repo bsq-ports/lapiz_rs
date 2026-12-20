@@ -5,9 +5,10 @@ use std::{
 };
 
 /// Shared libraries the shim links against. `lapiz` provides the API; the
-/// others satisfy inline code from the beatsaber-hook, custom-types and paper
-/// headers that the shim instantiates (`Bind<T>()`, `New_ctor`, logging).
-const LINKED_LIBS: &[&str] = &["lapiz", "beatsaber-hook", "custom-types", "paper2_scotland2"];
+/// others satisfy inline code from the beatsaber-hook, custom-types, paper and
+/// flamingo headers that the shim instantiates (`Bind<T>()`, `New_ctor`,
+/// logging, and affinity's `HookHandle::Install`).
+const LINKED_LIBS: &[&str] = &["lapiz", "beatsaber-hook", "custom-types", "paper2_scotland2", "flamingo"];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=LAPIZ_QPM_DIR");
@@ -46,6 +47,28 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
         .allowlist_function("lapiz_.*|AutoRegister")
         .allowlist_type("Lapiz.*|Il2Cpp.*")
         .allowlist_var("LAPIZ_.*")
+        // il2cpp types come from quest-hook-rs's libil2cpp, and the Zenject
+        // types from crate::zenject, instead of opaque bindgen structs. All of
+        // them are #[repr(C)]/#[repr(transparent)] over the C layouts.
+        .blocklist_type(
+            "Il2CppClass|Il2CppObject|Il2CppArray|Il2CppReflectionType|MethodInfo\
+             |LapizDiContainer|LapizSceneDecoratorContext|LapizInjectContext|LapizFromBinder\
+             |LapizScopeConcreteIdArgConditionCopyNonLazyBinder\
+             |LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder\
+             |LapizGameObjectCreationParameters",
+        )
+        .raw_line("pub use ::libil2cpp::{Il2CppClass, Il2CppObject, Il2CppReflectionType, MethodInfo};")
+        .raw_line("/// `System.Object[]`, as Lapiz's `ArrayW<System::Object*>`.")
+        .raw_line("pub type Il2CppArray = ::libil2cpp::Il2CppArray<::libil2cpp::Il2CppObject>;")
+        .raw_line(
+            "pub use crate::zenject::{DiContainer as LapizDiContainer, \
+             SceneDecoratorContext as LapizSceneDecoratorContext, InjectContext as LapizInjectContext, \
+             FromBinder as LapizFromBinder, \
+             ScopeConcreteIdArgConditionCopyNonLazyBinder as LapizScopeConcreteIdArgConditionCopyNonLazyBinder, \
+             NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder as \
+             LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder, \
+             GameObjectCreationParameters as LapizGameObjectCreationParameters};",
+        )
         .prepend_enum_name(false)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
 
@@ -113,7 +136,10 @@ fn compile_shim(manifest: &Path, toolchain: &Toolchain) -> Result<(), Box<dyn st
         .cpp_link_stdlib(None)
         .file(manifest.join("cshim/lapiz_c.cpp"))
         .include(manifest.join("cshim"))
-        .include(&toolchain.includes);
+        .include(&toolchain.includes)
+        // Lapiz's own headers include each other relative to its root
+        // (e.g. affinity/HookHandle.hpp includes "objects/...").
+        .include(toolchain.includes.join("lapiz"));
 
     for path in &toolchain.include_paths {
         build.include(path);

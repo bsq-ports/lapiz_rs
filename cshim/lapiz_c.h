@@ -31,6 +31,7 @@ typedef struct Il2CppClass Il2CppClass;
 typedef struct Il2CppObject Il2CppObject;
 typedef struct Il2CppArray Il2CppArray;
 typedef struct Il2CppReflectionType Il2CppReflectionType; /* System.Type */
+typedef struct MethodInfo MethodInfo;
 
 /* ---- opaque game / Zenject handles -------------------------------------- */
 
@@ -47,6 +48,8 @@ typedef struct LapizSaberModelController LapizSaberModelController;       /* Sab
 typedef struct LapizSaberModelRegistrationWrapper LapizSaberModelRegistrationWrapper;
 typedef struct LapizRedecoratorRegistration LapizRedecoratorRegistration; /* Lapiz.Objects.TemplateRedecoratorRegistration */
 typedef struct LapizObjectStateContainer LapizObjectStateContainer;       /* native, owned by the caller */
+typedef struct LapizHookHandle LapizHookHandle;                           /* Lapiz.Affinity.HookHandle */
+typedef struct LapizInjectedSlot LapizInjectedSlot;                       /* native safe_ptr<Il2CppObject*> */
 
 /* ---- Lapiz::Zenject::Location (bit flags) ------------------------------- */
 
@@ -200,6 +203,60 @@ LapizSaberModelRegistrationWrapper* lapiz_saber_model_registration_from_factory(
 /* Binds `registration` into `container` so Lapiz's SaberModelProvider sees it. */
 bool lapiz_saber_model_registration_bind(LapizSaberModelRegistrationWrapper* registration,
                                          LapizDiContainer* container);
+
+/* ---- Lapiz::Affinity ---------------------------------------------------- */
+
+typedef struct LapizStr {
+    const char* data;
+    size_t len;
+} LapizStr;
+
+/* The runtime equivalent of a MAKE_AFFINITY_HOOK struct plus the
+ * AffinityHookBuilder settings. */
+typedef struct LapizAffinityHook {
+    LapizStr mod_id;          /* hook namespace; also the before/after key */
+    LapizStr mod_version;
+    uint64_t mod_version_long;
+    LapizStr name;            /* unique within the mod */
+
+    void* target;              /* address to hook; if NULL, `method` is used */
+    const MethodInfo* method;  /* hooks method->methodPointer */
+    void* hook;                /* the replacement function */
+    void** trampoline;         /* flamingo writes the original function here */
+
+    const LapizStr* before;    /* mod ids this hook runs before */
+    size_t before_len;
+    const LapizStr* after;     /* mod ids this hook runs after */
+    size_t after_len;
+    bool is_final;             /* run closest to the original function */
+
+    /* Optional: resolve an instance of this class from the container when the
+     * hook installs and store it in `injected`. Both or neither. */
+    Il2CppClass* injected_class;
+    LapizInjectedSlot* injected;
+} LapizAffinityHook;
+
+/* Binds a HookHandle for `hook` into `container`, as AffinityHookBuilder::install
+ * does: by id "mod_id:name", and through its interfaces as NonLazy, so Zenject
+ * installs the hook once the container is ready and uninstalls it on
+ * disposal. Copies everything in `hook` except the trampoline and slot
+ * pointers, which must stay valid for the life of the process.
+ *
+ * Note: if flamingo later refuses the hook (inside HookHandle::Initialize),
+ * Lapiz aborts the game; that failure cannot be reported here. */
+LapizHookHandle* lapiz_affinity_hook_install(const LapizAffinityHook* hook, LapizDiContainer* container);
+
+bool lapiz_hook_handle_is_installed(const LapizHookHandle* handle);
+
+/* Uninstalls the hook early. Returns false if it was not installed or flamingo
+ * failed to remove it. */
+bool lapiz_hook_handle_uninstall(LapizHookHandle* handle);
+
+/* A GC-safe slot for an injected object. Never freed. */
+LapizInjectedSlot* lapiz_injected_slot_new(void);
+
+/* The injected object, or NULL while the hook is not installed. */
+Il2CppObject* lapiz_injected_slot_get(const LapizInjectedSlot* slot);
 
 #ifdef __cplusplus
 }

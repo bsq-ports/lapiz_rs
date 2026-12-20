@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 
+#include "lapiz/affinity/affinity.hpp"
 #include "lapiz/AttributeRegistration.hpp"
 #include "lapiz/objects/ObjectStateContainer.hpp"
 #include "lapiz/objects/RedecoratorRegistration.hpp"
@@ -398,6 +399,108 @@ bool lapiz_saber_model_registration_bind(LapizSaberModelRegistrationWrapper* reg
             as<Lapiz::Sabers::SaberModelRegistrationWrapper>(registration));
         return true;
     });
+}
+
+// ---- Affinity ---------------------------------------------------------------------------
+//
+// Lapiz's AffinityHookBuilder<T>::install needs a compile-time hook struct T, but
+// only reads name/addr/hook/trampoline from it. This repeats its body with those
+// values supplied at runtime.
+
+LapizHookHandle* lapiz_affinity_hook_install(const LapizAffinityHook* hook, LapizDiContainer* container) {
+    using Lapiz::Affinity::AffinityHookInfo;
+    using Lapiz::Affinity::AffinityInjectedParameter;
+    using Lapiz::Affinity::HookHandle;
+
+    return guarded<LapizHookHandle*>(nullptr, [&]() -> LapizHookHandle* {
+        if (!require(hook, "hook") || !require(container, "container") || !require(hook->hook, "hook->hook") ||
+            !require(hook->trampoline, "hook->trampoline"))
+            return nullptr;
+
+        std::string name(view(hook->name.data, hook->name.len));
+        if (name.empty()) {
+            set_error("hook->name is empty");
+            return nullptr;
+        }
+
+        // AffinityHookBuilder::install aborts the game here; report an error instead.
+        void* addr = hook->target;
+        if (!addr && hook->method) addr = reinterpret_cast<void*>(hook->method->methodPointer);
+        if (!addr) {
+            set_error("hook '" + name + "' has no target address (method not found or not compiled?)");
+            return nullptr;
+        }
+        if (!hook->injected_class != !hook->injected) {
+            set_error("hook->injected_class and hook->injected must be set together");
+            return nullptr;
+        }
+
+        modloader::ModInfo mod(view(hook->mod_id.data, hook->mod_id.len),
+                               view(hook->mod_version.data, hook->mod_version.len),
+                               static_cast<size_t>(hook->mod_version_long));
+        if (mod.id.empty()) {
+            set_error("hook->mod_id is empty");
+            return nullptr;
+        }
+
+        flamingo::HookPriority priority{};
+        for (size_t i = 0; i < hook->before_len; i++)
+            priority.befores.emplace_back(std::string(view(hook->before[i].data, hook->before[i].len)));
+        for (size_t i = 0; i < hook->after_len; i++)
+            priority.afters.emplace_back(std::string(view(hook->after[i].data, hook->after[i].len)));
+        priority.is_final = hook->is_final;
+
+        flamingo::HookInfo flamingo_info(hook->hook, addr, hook->trampoline,
+                                         flamingo::HookNameMetadata{.name = name, .namespaze = mod.id},
+                                         std::move(priority));
+
+        std::optional<AffinityInjectedParameter> injected = std::nullopt;
+        if (hook->injected) {
+            auto slot = reinterpret_cast<safe_ptr<Il2CppObject*>*>(hook->injected);
+            slot->emplace(nullptr);
+            injected = AffinityInjectedParameter{
+                .type = &hook->injected_class->byval_arg,
+                .value = slot,
+            };
+        }
+
+        auto info = AffinityHookInfo{
+            .logger_ = Paper::LoggerContext(mod.id),
+            .mod_ = mod,
+            .hook_info_ = std::move(flamingo_info),
+            .injected_parameter_ = injected,
+        };
+
+        auto di = as<::Zenject::DiContainer>(container);
+        auto* handle = HookHandle::New_ctor();
+        handle->Configure(mod, name, std::move(info));
+        handle->container = di;
+
+        auto id = static_cast<System::String*>(StringW(mod.id + ":" + name));
+        di->BindInstance(handle)->WithId(static_cast<System::Object*>(id))->AsCached();
+        di->BindInterfacesTo<HookHandle*>()->FromInstance(handle)->AsCached()->NonLazy();
+        return reinterpret_cast<LapizHookHandle*>(handle);
+    });
+}
+
+bool lapiz_hook_handle_is_installed(const LapizHookHandle* handle) {
+    return handle && reinterpret_cast<const Lapiz::Affinity::HookHandle*>(handle)->IsInstalled();
+}
+
+bool lapiz_hook_handle_uninstall(LapizHookHandle* handle) {
+    return guarded(false, [&] {
+        if (!require(handle, "handle")) return false;
+        return reinterpret_cast<Lapiz::Affinity::HookHandle*>(handle)->Uninstall();
+    });
+}
+
+LapizInjectedSlot* lapiz_injected_slot_new(void) {
+    return reinterpret_cast<LapizInjectedSlot*>(new safe_ptr<Il2CppObject*>());
+}
+
+Il2CppObject* lapiz_injected_slot_get(const LapizInjectedSlot* slot) {
+    if (!slot) return nullptr;
+    return reinterpret_cast<const safe_ptr<Il2CppObject*>*>(slot)->unchecked_ptr();
 }
 
 }  // extern "C"

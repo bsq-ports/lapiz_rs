@@ -15,6 +15,7 @@
 -Wno-extra-qualification
 -I.
 -I../extern/includes
+-I../extern/includes/lapiz
 -I../extern/includes/scotland2
 -I../extern/includes/flamingo
 -I../extern/includes/bs-cordl

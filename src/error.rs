@@ -19,6 +19,10 @@ impl Error {
         &self.message
     }
 
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self { message: message.into() }
+    }
+
     /// Reads the shim's error for the last call on this thread.
     pub(crate) fn last() -> Self {
         // SAFETY: returns NULL or a NUL-terminated string that stays valid until

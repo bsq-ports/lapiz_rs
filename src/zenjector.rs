@@ -1,9 +1,12 @@
 use std::ptr::{self, NonNull};
 
+use libil2cpp::{Il2CppArray, Il2CppObject, RefType, Type};
+
 use crate::{
-    Location, Result, callback,
+    Location, Result, callback, class,
     error::{check, check_ptr},
-    lapiz_raw::{self as raw, Il2CppArray, Il2CppClass, Il2CppObject, LapizDiContainer, LapizSceneDecoratorContext},
+    lapiz_raw as raw,
+    zenject::{DiContainer, SceneDecoratorContext},
 };
 
 /// A mod's handle for installing Zenject bindings: `Lapiz::Zenject::Zenjector`.
@@ -11,8 +14,15 @@ use crate::{
 /// Lapiz keeps one zenjector per mod for the life of the process, so this is a
 /// plain copyable pointer. It is neither `Send` nor `Sync`: use it from the
 /// Unity main thread, as Lapiz does.
+///
+/// Type parameters are libil2cpp [`Type`]s, the Rust counterpart of the C++
+/// template parameters in Lapiz's API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Zenjector(NonNull<raw::LapizZenjector>);
+
+fn params(parameters: Option<&mut Il2CppArray<Il2CppObject>>) -> *mut raw::Il2CppArray {
+    parameters.map_or(ptr::null_mut(), ptr::from_mut)
+}
 
 impl Zenjector {
     /// Returns the zenjector for the mod `mod_id`, creating it on first use.
@@ -30,89 +40,102 @@ impl Zenjector {
         self.0.as_ptr()
     }
 
-    /// Calls `install` with the `DiContainer` of each installer at `location`,
+    /// Calls `install` with the container of each installer at `location`,
     /// every time one of them installs its bindings.
     pub fn install<F>(self, location: Location, install: F) -> Result<()>
     where
-        F: Fn(*mut LapizDiContainer) + Send + Sync + 'static,
+        F: Fn(&mut DiContainer) + Send + Sync + 'static,
     {
         check(unsafe { raw::lapiz_zenjector_install(self.as_ptr(), location.bits(), callback::install(install)) })
     }
 
-    /// Calls `install` with the `DiContainer` whenever the installer type
-    /// `base_installer` installs its bindings.
+    /// Calls `install` with the container whenever the installer `TBase`
+    /// installs its bindings: Lapiz's `Install<TBaseInstaller>(callback)`.
     ///
-    /// # Safety
-    /// `base_installer` must be a valid `Il2CppClass*` for a Zenject installer.
-    pub unsafe fn install_with<F>(self, base_installer: *mut Il2CppClass, install: F) -> Result<()>
+    /// Fails if `TBase` is not a `Zenject.IInstaller`.
+    ///
+    /// # Panics
+    /// If `TBase`'s class cannot be found.
+    pub fn install_with<TBase, F>(self, install: F) -> Result<()>
     where
-        F: Fn(*mut LapizDiContainer) + Send + Sync + 'static,
+        TBase: Type,
+        F: Fn(&mut DiContainer) + Send + Sync + 'static,
     {
-        check(unsafe { raw::lapiz_zenjector_install_with(self.as_ptr(), base_installer, callback::install(install)) })
+        let base = class::installer::<TBase>()?;
+        check(unsafe { raw::lapiz_zenjector_install_with(self.as_ptr(), base, callback::install(install)) })
     }
 
-    /// Installs your own installer type at `location`.
+    /// Installs your installer `T` at `location`: Lapiz's
+    /// `Install<T>(location, parameters)`.
     ///
-    /// `parameters`, an `object[]` or null, replaces Zenject's constructor
-    /// injection for the installer; the installer cannot be a `MonoInstaller`
-    /// then.
+    /// `parameters`, if given, replaces Zenject's constructor injection for the
+    /// installer, which then cannot be a `MonoInstaller`.
     ///
-    /// # Safety
-    /// `installer` must be a valid `Il2CppClass*` for a Zenject installer, and
-    /// `parameters` must be null or a valid `System.Object[]`.
-    pub unsafe fn install_installer(
+    /// Fails if `T` is not a `Zenject.IInstaller`.
+    ///
+    /// # Panics
+    /// If `T`'s class cannot be found.
+    pub fn install_installer<T: Type>(
         self,
-        installer: *mut Il2CppClass,
         location: Location,
-        parameters: *mut Il2CppArray,
+        parameters: Option<&mut Il2CppArray<Il2CppObject>>,
     ) -> Result<()> {
-        check(unsafe { raw::lapiz_zenjector_install_installer(self.as_ptr(), installer, location.bits(), parameters) })
-    }
-
-    /// Installs your own installer type alongside the installer type
-    /// `base_installer`. See [`Self::install_installer`] for `parameters`.
-    ///
-    /// # Safety
-    /// `installer` and `base_installer` must be valid `Il2CppClass*` for Zenject
-    /// installers, and `parameters` must be null or a valid `System.Object[]`.
-    pub unsafe fn install_installer_with(
-        self,
-        installer: *mut Il2CppClass,
-        base_installer: *mut Il2CppClass,
-        parameters: *mut Il2CppArray,
-    ) -> Result<()> {
+        let installer = class::installer::<T>()?;
         check(unsafe {
-            raw::lapiz_zenjector_install_installer_with(self.as_ptr(), installer, base_installer, parameters)
+            raw::lapiz_zenjector_install_installer(self.as_ptr(), installer, location.bits(), params(parameters))
         })
     }
 
-    /// Finds the first instance of `ty` in the `SceneDecoratorContext` whose
-    /// contract name is `contract`, and passes it to `mutate`.
+    /// Installs your installer `T` alongside the installer `TBase`: Lapiz's
+    /// `Install<T, TBase>(parameters)`. See [`install_installer`](Self::install_installer)
+    /// for `parameters`.
     ///
-    /// # Safety
-    /// `ty` must be a valid `Il2CppClass*`.
-    pub unsafe fn mutate<F>(self, ty: *mut Il2CppClass, contract: &str, mutate: F) -> Result<()>
+    /// Fails if `T` or `TBase` is not a `Zenject.IInstaller`.
+    ///
+    /// # Panics
+    /// If either class cannot be found.
+    pub fn install_installer_with<T: Type, TBase: Type>(
+        self,
+        parameters: Option<&mut Il2CppArray<Il2CppObject>>,
+    ) -> Result<()> {
+        let installer = class::installer::<T>()?;
+        let base = class::installer::<TBase>()?;
+        check(unsafe {
+            raw::lapiz_zenjector_install_installer_with(self.as_ptr(), installer, base, params(parameters))
+        })
+    }
+
+    /// Finds the first `T` in the `SceneDecoratorContext` whose contract name
+    /// is `contract`, and passes it to `mutate`: Lapiz's `Mutate<T>`.
+    ///
+    /// # Panics
+    /// If `T`'s class cannot be found.
+    pub fn mutate<T, F>(self, contract: &str, mutate: F) -> Result<()>
     where
-        F: Fn(*mut LapizSceneDecoratorContext, *mut Il2CppObject) + Send + Sync + 'static,
+        T: RefType,
+        F: Fn(&mut SceneDecoratorContext, &mut T) + Send + Sync + 'static,
     {
         check(unsafe {
             raw::lapiz_zenjector_mutate(
                 self.as_ptr(),
-                ty,
+                class::ptr_of::<T>(),
                 contract.as_ptr().cast(),
                 contract.len(),
-                callback::mutate(mutate),
+                callback::mutate::<T, F>(mutate),
             )
         })
     }
 
-    /// Finds the first instance of `ty` in the `SceneDecoratorContext` whose
-    /// contract name is `contract`, and binds it into the active container.
+    /// Finds the first `T` in the `SceneDecoratorContext` whose contract name
+    /// is `contract`, and binds it into the active container: Lapiz's
+    /// `Expose<T>`.
     ///
-    /// # Safety
-    /// `ty` must be a valid `Il2CppClass*`.
-    pub unsafe fn expose(self, ty: *mut Il2CppClass, contract: &str) -> Result<()> {
-        check(unsafe { raw::lapiz_zenjector_expose(self.as_ptr(), ty, contract.as_ptr().cast(), contract.len()) })
+    /// # Panics
+    /// If `T`'s class cannot be found.
+    pub fn expose<T: Type>(self, contract: &str) -> Result<()> {
+        check(unsafe {
+            raw::lapiz_zenjector_expose(self.as_ptr(), class::ptr_of::<T>(), contract.as_ptr().cast(), contract.len())
+        })
     }
 }
 
@@ -123,7 +146,3 @@ impl Zenjector {
 pub fn auto_register() {
     unsafe { raw::AutoRegister() }
 }
-
-/// A null `object[]` for the `parameters` argument of
-/// [`Zenjector::install_installer`].
-pub const NO_PARAMETERS: *mut Il2CppArray = ptr::null_mut();

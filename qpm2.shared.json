@@ -32,12 +32,12 @@
       "id": "lapiz_rs"
     },
     "dependencies": {
-      "paper2_scotland2": {
-        "versionRange": "^4.8.1",
-        "qmod": "required"
-      },
       "lapiz": {
         "versionRange": "^0.4.0",
+        "qmod": "required"
+      },
+      "flamingo": {
+        "versionRange": "^1.3.3",
         "qmod": "required"
       },
       "custom-types": {
@@ -46,6 +46,10 @@
       },
       "beatsaber-hook": {
         "versionRange": "^10.0.0",
+        "qmod": "required"
+      },
+      "paper2_scotland2": {
+        "versionRange": "^4.8.1",
         "qmod": "required"
       }
     },
@@ -70,6 +74,37 @@
       ],
       "restoredEnv": {}
     },
+    "custom-types": {
+      "restoredVersion": "1.1.0",
+      "qpkgChecksum": "8f71f446e09d9f32e8721564c63aabf7736508de3221bfdc776d6894c47f3614",
+      "restoredBinaries": [
+        "build/libcustom-types.so"
+      ],
+      "restoredEnv": {}
+    },
+    "libil2cpp": {
+      "restoredVersion": "39.0.1",
+      "qpkgChecksum": "d842433f7b4674588bbb10cd269914390b2c2baa4d99e99d0cb2133e997305df",
+      "restoredBinaries": [],
+      "restoredEnv": {}
+    },
+    "beatsaber-hook": {
+      "restoredVersion": "10.0.0",
+      "qpkgChecksum": "8044cb3c1bac4959443e696d618f9974a2e42aecc4f5d663ec4c275b2d69b532",
+      "restoredBinaries": [
+        "build/libbeatsaber-hook.so"
+      ],
+      "restoredEnv": {}
+    },
+    "bs-cordl": {
+      "restoredVersion": "4700.0.0",
+      "qpkgChecksum": "e232563822580a2a8d4ff6f665acfb5657ceaafc8c1641e12a4a6abd469f7e2a",
+      "restoredBinaries": [],
+      "restoredEnv": {
+        "QMOD_GAME_ID": "com.beatgames.beatsaber",
+        "QMOD_GAME_VERSION": "1.47.0_38915"
+      }
+    },
     "fmt": {
       "restoredVersion": "12.2.1",
       "qpkgChecksum": "918012cba1ed2c388ffab91a7bf66e101d0afea8581f0aad9d971097f4217e7d",
@@ -84,42 +119,11 @@
       ],
       "restoredEnv": {}
     },
-    "bs-cordl": {
-      "restoredVersion": "4700.0.0",
-      "qpkgChecksum": "e232563822580a2a8d4ff6f665acfb5657ceaafc8c1641e12a4a6abd469f7e2a",
-      "restoredBinaries": [],
-      "restoredEnv": {
-        "QMOD_GAME_ID": "com.beatgames.beatsaber",
-        "QMOD_GAME_VERSION": "1.47.0_38915"
-      }
-    },
-    "beatsaber-hook": {
-      "restoredVersion": "10.0.0",
-      "qpkgChecksum": "8044cb3c1bac4959443e696d618f9974a2e42aecc4f5d663ec4c275b2d69b532",
-      "restoredBinaries": [
-        "build/libbeatsaber-hook.so"
-      ],
-      "restoredEnv": {}
-    },
-    "libil2cpp": {
-      "restoredVersion": "39.0.1",
-      "qpkgChecksum": "d842433f7b4674588bbb10cd269914390b2c2baa4d99e99d0cb2133e997305df",
-      "restoredBinaries": [],
-      "restoredEnv": {}
-    },
     "flamingo": {
       "restoredVersion": "1.3.3",
       "qpkgChecksum": "0e0e706fd3130af5930d04a264289c05ad3dde14d8a75d63de8b7d3e31f02eac",
       "restoredBinaries": [
         "build/libflamingo.so"
-      ],
-      "restoredEnv": {}
-    },
-    "custom-types": {
-      "restoredVersion": "1.1.0",
-      "qpkgChecksum": "8f71f446e09d9f32e8721564c63aabf7736508de3221bfdc776d6894c47f3614",
-      "restoredBinaries": [
-        "build/libcustom-types.so"
       ],
       "restoredEnv": {}
     }
