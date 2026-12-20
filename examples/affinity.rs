@@ -1,14 +1,7 @@
 //! Affinity hooks: hooks that live only as long as a Zenject container.
 //!
-//! Both hooks here target `PauseController.Pause` and are installed at
-//! [`Location::GAME_CORE`]. Zenject installs them when a level's GameCore
-//! container is ready and removes them when the level ends, so they never run
-//! in the menu, and nothing has to clean them up.
-//!
-//! * `log_pause` uses `#[inject(T)]` (Lapiz's `MAKE_AFFINITY_HOOK_INJECTED`)
-//!   to receive the level's `GameplayCoreSceneSetupData` from the container.
-//! * `count_pauses` shows ordering: it is the final hook, so it runs closest
-//!   to the original method, after every other mod's hooks.
+//! Both hooks target `PauseController.Pause` at [`Location::GAME_CORE`], so
+//! they only run during a level.
 #![cfg(target_os = "android")]
 
 mod common;
@@ -16,9 +9,8 @@ mod common;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use lapiz_rs::{
-    Location,
-    affinity::HookTarget,
-    libil2cpp::{Il2CppObject, Type, unsafe_impl_reference_type},
+    Location, affinity_hook,
+    libil2cpp::{Il2CppObject, unsafe_impl_reference_type},
 };
 use tracing::{error, info};
 
@@ -31,8 +23,15 @@ pub struct PauseController {
 }
 unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for PauseController.object => PauseController);
 
-/// What the player picked: beatmap, modifiers, environment and so on. Bound
-/// in every GameCore container.
+impl PauseController {
+    /// `public void Pause()`. Hooks targeting it by path are type-checked.
+    #[allow(non_snake_case)]
+    pub fn Pause(this: &mut PauseController) {
+        this.object.invoke_void("Pause", ()).unwrap();
+    }
+}
+
+/// The level's setup, bound in every GameCore container.
 #[repr(C)]
 pub struct GameplayCoreSceneSetupData {
     object: Il2CppObject,
@@ -41,24 +40,25 @@ unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for GameplayCoreSceneSetupDat
 
 static PAUSES: AtomicU32 = AtomicU32::new(0);
 
-// Hooks take the C# signature: `this`, then the method's parameters.
-// `PauseController.Pause()` has none.
-lapiz_rs::affinity_hook! {
-    #[inject(GameplayCoreSceneSetupData)]
-    /// Logs each pause along with the level's setup data.
-    fn log_pause(this: &mut PauseController) {
-        info!("paused; setup data at {:p}", injected().get_pointer());
-        unsafe { original(this) }
-    }
+/// Logs each pause with the level's setup data.
+// Target by name: namespace ("" is global), class, method.
+#[affinity_hook(
+    "", "PauseController", "Pause",
+    mod_id = &MOD_INFO.id,
+    after = "some-hud-mod",
+)]
+#[inject(GameplayCoreSceneSetupData)]
+fn log_pause(this: &mut PauseController) {
+    info!("paused; setup data at {:p}", log_pause.injected().get_pointer());
+    log_pause.original(this)
 }
 
-lapiz_rs::affinity_hook! {
-    /// Counts pauses in the current level.
-    fn count_pauses(this: &mut PauseController) {
-        let count = PAUSES.fetch_add(1, Ordering::Relaxed) + 1;
-        info!("pause #{count} this level");
-        unsafe { original(this) }
-    }
+/// Counts pauses in the current level. Runs last, next to the original.
+#[affinity_hook(PauseController::Pause, mod_id = &MOD_INFO.id, final)]
+fn count_pauses(this: &mut PauseController) {
+    let count = PAUSES.fetch_add(1, Ordering::Relaxed) + 1;
+    info!("pause #{count} this level");
+    count_pauses.original(this)
 }
 
 #[unsafe(no_mangle)]
@@ -70,24 +70,8 @@ extern "C" fn late_load() {
 
 fn install() -> lapiz_rs::Result<()> {
     zenjector()?.install(Location::GAME_CORE, |container| {
-        // Looks the method up by name and checks it takes no arguments and
-        // returns void, like the hooks above.
-        let pause = match PauseController::class().find_method::<(), (), (), 0>("Pause") {
-            Ok(method) => method,
-            Err(e) => return error!("PauseController.Pause not found: {e:?}"),
-        };
         PAUSES.store(0, Ordering::Relaxed);
-
-        // SAFETY: both hooks have Pause's signature.
-        let log = unsafe { log_pause::builder(&MOD_INFO.id, HookTarget::Method(pause)) }
-            // Let a hypothetical HUD mod see the pause first.
-            .after("some-hud-mod")
-            .install(container);
-        let count = unsafe { count_pauses::builder(&MOD_INFO.id, HookTarget::Method(pause)) }
-            .final_hook()
-            .install(container);
-
-        for result in [log, count] {
+        for result in [log_pause.install(container), count_pauses.install(container)] {
             if let Err(e) = result {
                 error!("binding a hook failed: {e}");
             }

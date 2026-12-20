@@ -6,12 +6,14 @@ description = "Rust bindings for Lapiz, the Zenject utility library for Beat Sab
 links = "lapiz"
 
 [dependencies]
+lapiz_rs_macros = { path = "macros", version = "0.1.0" }
 libil2cpp = { git = "https://github.com/QuestPackageManager/quest-hook-rs.git", branch = "master", package = "libil2cpp", features = ["il2cpp_v39"] }
 
 [lib]
 crate-type = ["lib"]
 
 [workspace]
+members = ["macros"]
 
 [features]
 default = ["link"]

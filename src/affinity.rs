@@ -1,46 +1,41 @@
 //! `Lapiz::Affinity`: hooks whose lifetime follows a Zenject container.
 //!
-//! An affinity hook is installed when its container's bindings are ready and
-//! uninstalled when the container is disposed, so a hook installed at
+//! A hook installs when its container is ready and uninstalls when it is
+//! disposed, so one installed at
 //! [`Location::GAME_CORE`](crate::Location::GAME_CORE) only runs during a level.
-//! Ordering against other mods' hooks on the same method is set with
-//! [`HookBuilder::before`], [`HookBuilder::after`] and
-//! [`HookBuilder::final_hook`], and is enforced by flamingo.
 //!
-//! Declare hooks with [`affinity_hook!`](crate::affinity_hook), then install
+//! Declare hooks with [`#[affinity_hook]`](crate::affinity_hook) and install
 //! them from a [`Zenjector::install`](crate::Zenjector::install) callback:
 //!
 //! ```no_run
-//! use lapiz_rs::{Location, Zenjector, affinity::HookTarget};
-//! use lapiz_rs::libil2cpp::{Il2CppObject, MethodInfo};
+//! use lapiz_rs::libil2cpp::{Il2CppObject, unsafe_impl_reference_type};
+//! use lapiz_rs::{Location, Zenjector, affinity_hook};
 //!
-//! lapiz_rs::affinity_hook! {
-//!     fn game_core_on_destroy(this: *mut Il2CppObject) {
-//!         // Runs only while a level is loaded.
-//!         unsafe { original(this) }
-//!     }
+//! #[repr(C)]
+//! pub struct PauseController { object: Il2CppObject }
+//! unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for PauseController.object => PauseController);
+//!
+//! #[repr(C)]
+//! pub struct GameplayCoreSceneSetupData { object: Il2CppObject }
+//! unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for GameplayCoreSceneSetupData.object => GameplayCoreSceneSetupData);
+//!
+//! #[affinity_hook("", "PauseController", "Pause", after = "other-mod")]
+//! #[inject(GameplayCoreSceneSetupData)] // optional
+//! fn pause(this: &mut PauseController) {
+//!     let _setup = pause.injected();
+//!     pause.original(this)
 //! }
 //!
-//! # fn find_method() -> &'static MethodInfo { unimplemented!() }
 //! fn late_load() -> lapiz_rs::Result<()> {
-//!     let target = HookTarget::Method(find_method()); // e.g. Il2CppClass::find_method
-//!     Zenjector::get("my-mod", "0.1.0", 0)?.install(Location::GAME_CORE, move |container| {
-//!         unsafe { game_core_on_destroy::builder("my-mod", target) }
-//!             .after("other-mod")
-//!             .install(container)
-//!             .expect("hook target not found");
+//!     Zenjector::get("my-mod", "0.1.0", 0)?.install(Location::GAME_CORE, |container| {
+//!         pause.install(container).expect("PauseController.Pause not found");
 //!     })
 //! }
 //! # fn main() { let _ = late_load; }
 //! ```
 //!
-//! A hook's signature is the C# method's: `this` first for instance methods,
-//! then the method's parameters. il2cpp's native functions also take a
-//! trailing `const MethodInfo*`; the macro adds and forwards it for you.
-//!
-//! Unlike Lapiz's `MAKE_AFFINITY_HOOK_MATCH`, nothing checks the hook's
-//! signature against the target method: a mismatch builds fine and crashes in
-//! game.
+//! Hooks use the C# signature, with `this` first for instance methods.
+//! `install` checks it against the target method.
 
 use std::{
     ffi::c_void,
@@ -68,7 +63,7 @@ unsafe impl Send for HookTarget {}
 unsafe impl Sync for HookTarget {}
 
 /// A GC-safe slot that holds a hook's injected object while the hook is
-/// installed. [`affinity_hook!`](crate::affinity_hook) makes one per
+/// installed. [`#[affinity_hook]`](crate::affinity_hook) makes one per
 /// `#[inject(T)]` hook.
 #[derive(Debug)]
 pub struct InjectedSlot(NonNull<raw::LapizInjectedSlot>);
@@ -105,8 +100,8 @@ impl Default for InjectedSlot {
 
 /// Configures and installs one affinity hook: Lapiz's `AffinityHookBuilder`.
 ///
-/// Usually made by the `builder` function that
-/// [`affinity_hook!`](crate::affinity_hook) generates.
+/// Usually made by the `builder` method of a
+/// [`#[affinity_hook]`](crate::affinity_hook) static.
 #[derive(Debug)]
 #[must_use = "a hook does nothing until `install` is called"]
 pub struct HookBuilder {
@@ -179,7 +174,7 @@ impl HookBuilder {
     }
 
     /// When the hook installs, resolves a `T` from the container and stores it
-    /// in `slot`: Lapiz's `MAKE_AFFINITY_HOOK_INJECTED`. Hooks declared with
+    /// in `slot`: Lapiz's `MAKE_AFFINITY_HOOK_INJECTED`. Hooks marked
     /// `#[inject(T)]` call this for you.
     ///
     /// # Panics
@@ -277,18 +272,86 @@ impl HookHandle {
     }
 }
 
-/// Support code for [`affinity_hook!`]. Not part of the public API.
+/// Used by `#[affinity_hook]`. Not public API.
 #[doc(hidden)]
 pub mod __private {
-    use std::cell::Cell;
+    use std::{
+        cell::Cell,
+        ffi::c_void,
+        sync::{
+            OnceLock,
+            atomic::{AtomicPtr, Ordering},
+        },
+    };
 
-    use libil2cpp::MethodInfo;
+    use libil2cpp::{Il2CppClass, MethodInfo, Parameters, Return, ThisParameter, WrapRaw};
+
+    use super::InjectedSlot;
+    use crate::{Error, Result};
+
+    /// The state behind one hook static.
+    #[derive(Debug)]
+    pub struct HookState {
+        /// Next function in the chain; null while not installed.
+        trampoline: AtomicPtr<c_void>,
+        /// Only allocated for `#[inject]` hooks.
+        injected: OnceLock<InjectedSlot>,
+    }
+
+    impl HookState {
+        #[allow(clippy::new_without_default)]
+        pub const fn new() -> Self {
+            Self {
+                trampoline: AtomicPtr::new(std::ptr::null_mut()),
+                injected: OnceLock::new(),
+            }
+        }
+
+        pub fn trampoline(&'static self) -> &'static AtomicPtr<c_void> {
+            &self.trampoline
+        }
+
+        pub fn injected_slot(&'static self) -> &'static InjectedSlot {
+            self.injected.get_or_init(InjectedSlot::new)
+        }
+
+        /// The trampoline. Panics with `not_installed` if null.
+        pub fn original(&self, not_installed: &str) -> *mut c_void {
+            let ptr = self.trampoline.load(Ordering::Acquire);
+            assert!(!ptr.is_null(), "{not_installed}");
+            ptr
+        }
+    }
+
+    /// Finds a hookable method matching `T`, `P` and `R`.
+    pub fn resolve<T: ThisParameter, P: Parameters, R: Return>(
+        class: Option<&'static Il2CppClass>,
+        namespace: &str,
+        class_name: &str,
+        method: &str,
+    ) -> Result<&'static MethodInfo> {
+        let full_name = if namespace.is_empty() {
+            format!("{class_name}.{method}")
+        } else {
+            format!("{namespace}.{class_name}.{method}")
+        };
+        let class = class
+            .or_else(|| Il2CppClass::find(namespace, class_name))
+            .ok_or_else(|| Error::new(format!("{full_name}: class not found")))?;
+        let found = class
+            .find_method_callee::<T, P, R>(method)
+            .map_err(|e| Error::new(format!("{full_name}: no method with the hook's signature ({e:?})")))?;
+        if found.is_abstract() || found.raw().methodPointer.is_none() {
+            return Err(Error::new(format!("{full_name}: method has no code to hook")));
+        }
+        Ok(found)
+    }
 
     thread_local! {
         static CURRENT_METHOD: Cell<*const MethodInfo> = const { Cell::new(std::ptr::null()) };
     }
 
-    /// Records the `MethodInfo` a hook was called with until the guard drops.
+    /// Holds the current hook's `MethodInfo` until dropped.
     pub struct MethodScope {
         previous: *const MethodInfo,
     }
@@ -305,220 +368,77 @@ pub mod __private {
         }
     }
 
-    /// The `MethodInfo` of the innermost running hook on this thread, or null.
+    /// The innermost running hook's `MethodInfo` on this thread, or null.
     pub fn current_method() -> *const MethodInfo {
         CURRENT_METHOD.with(Cell::get)
     }
-}
-
-/// Declares an affinity hook: Lapiz's `MAKE_AFFINITY_HOOK`, or with
-/// `#[inject(T)]`, `MAKE_AFFINITY_HOOK_INJECTED`.
-///
-/// Write the C# method's signature: `this` first for instance methods, then
-/// its parameters. il2cpp passes native methods a trailing `const MethodInfo*`;
-/// the generated `hook` takes it, and `original` passes it on, so it never
-/// appears in your code.
-///
-/// ```no_run
-/// use lapiz_rs::libil2cpp::{Il2CppObject, unsafe_impl_reference_type};
-///
-/// #[repr(C)]
-/// pub struct PauseController { object: Il2CppObject }
-/// unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for PauseController.object => PauseController);
-///
-/// #[repr(C)]
-/// pub struct GameplayCoreSceneSetupData { object: Il2CppObject }
-/// unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for GameplayCoreSceneSetupData.object => GameplayCoreSceneSetupData);
-///
-/// lapiz_rs::affinity_hook! {
-///     #[inject(GameplayCoreSceneSetupData)] // optional; must come first
-///     /// Other attributes and docs.
-///     pub fn pause(this: &mut PauseController) {
-///         // `injected()` returns the injected `Gc<T>` (only with #[inject]).
-///         let _setup = injected();
-///         // `original(args...)` calls the next hook or the original function.
-///         unsafe { original(this) }
-///     }
-/// }
-/// # fn main() {}
-/// ```
-///
-/// See `examples/affinity.rs` for installing it.
-///
-/// This expands to a module `name` with:
-///
-/// * `hook`: the `extern "C"` replacement function, containing the body. It
-///   takes your parameters plus il2cpp's trailing `*const MethodInfo`.
-/// * `unsafe fn original(...)`: calls the trampoline with your arguments and
-///   the `MethodInfo` this hook received (null when called outside the hook).
-///   Panics if the hook is not installed.
-/// * `TRAMPOLINE`: where flamingo stores the next function in the chain.
-/// * `fn injected() -> Gc<T>`: with `#[inject(T)]`, the injected object, or
-///   null while the hook is not installed.
-/// * `unsafe fn builder(mod_id, target) -> HookBuilder`.
-///
-/// The body is inside that module, which glob-imports its parent, so it can
-/// use the parent's names. Invoke the macro at module level: inside a function,
-/// the parent is the enclosing module, so the function's own `use` items are
-/// not visible to the body or the signature.
-#[macro_export]
-macro_rules! affinity_hook {
-    (
-        #[inject($inject:ty)]
-        $(#[$meta:meta])*
-        $vis:vis fn $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $(-> $ret:ty)? $body:block
-    ) => {
-        $crate::affinity_hook! {
-            @impl [$inject] $(#[$meta])* $vis fn $name($($arg: $ty),*) $(-> $ret)? $body
-        }
-    };
-    (
-        @impl [$($inject:ty)?]
-        $(#[$meta:meta])*
-        $vis:vis fn $name:ident ( $($arg:ident : $ty:ty),* ) $(-> $ret:ty)? $body:block
-    ) => {
-        $(#[$meta])*
-        #[allow(dead_code)]
-        $vis mod $name {
-            #[allow(unused_imports)]
-            use super::*;
-
-            /// Where flamingo stores the next function in the hook chain.
-            /// Null while the hook is not installed.
-            pub static TRAMPOLINE: ::std::sync::atomic::AtomicPtr<::std::ffi::c_void> =
-                ::std::sync::atomic::AtomicPtr::new(::std::ptr::null_mut());
-
-            /// The replacement function flamingo installs.
-            pub extern "C" fn hook(
-                $($arg: $ty,)*
-                method: *const $crate::libil2cpp::MethodInfo,
-            ) $(-> $ret)? {
-                let _method_scope = $crate::affinity::__private::enter(method);
-                $body
-            }
-
-            /// Calls the next hook in the chain, or the original function.
-            ///
-            /// # Safety
-            /// The arguments must be valid for the hooked method.
-            ///
-            /// # Panics
-            /// If the hook is not installed.
-            pub unsafe fn original($($arg: $ty),*) $(-> $ret)? {
-                let ptr = TRAMPOLINE.load(::std::sync::atomic::Ordering::Acquire);
-                assert!(
-                    !ptr.is_null(),
-                    concat!("affinity hook `", stringify!($name), "` called original() while not installed"),
-                );
-                // SAFETY: flamingo stored the address of a function with this
-                // signature, since `hook` has it and both share a target.
-                let original: unsafe extern "C" fn(
-                    $($ty,)*
-                    *const $crate::libil2cpp::MethodInfo,
-                ) $(-> $ret)? =
-                    unsafe { ::std::mem::transmute::<*mut ::std::ffi::c_void, _>(ptr) };
-                unsafe { original($($arg,)* $crate::affinity::__private::current_method()) }
-            }
-
-            $(
-                static INJECTED: ::std::sync::LazyLock<$crate::affinity::InjectedSlot> =
-                    ::std::sync::LazyLock::new($crate::affinity::InjectedSlot::new);
-
-                /// The injected object, or null while the hook is not installed.
-                pub fn injected() -> $crate::libil2cpp::Gc<$inject> {
-                    // SAFETY: `builder` registers INJECTED for this type only.
-                    unsafe { INJECTED.get::<$inject>() }
-                }
-            )?
-
-            /// Starts installing this hook for the mod `mod_id`.
-            ///
-            /// # Safety
-            /// `target` must be valid, take this hook's parameters, and use
-            /// il2cpp's convention (a trailing `const MethodInfo*`).
-            pub unsafe fn builder(mod_id: &str, target: $crate::affinity::HookTarget) -> $crate::affinity::HookBuilder {
-                let hook_fn: extern "C" fn(
-                    $($ty,)*
-                    *const $crate::libil2cpp::MethodInfo,
-                ) $(-> $ret)? = hook;
-                let builder = unsafe {
-                    $crate::affinity::HookBuilder::new(
-                        stringify!($name),
-                        hook_fn as *mut ::std::ffi::c_void,
-                        &TRAMPOLINE,
-                        mod_id,
-                        target,
-                    )
-                };
-                $( let builder = builder.inject::<$inject>(&INJECTED); )?
-                builder
-            }
-        }
-    };
-    (
-        $(#[$meta:meta])*
-        $vis:vis fn $name:ident ( $($arg:ident : $ty:ty),* $(,)? ) $(-> $ret:ty)? $body:block
-    ) => {
-        $crate::affinity_hook! {
-            @impl [] $(#[$meta])* $vis fn $name($($arg: $ty),*) $(-> $ret)? $body
-        }
-    };
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
 
-    use libil2cpp::MethodInfo;
+    use libil2cpp::{Il2CppObject, MethodInfo};
 
-    crate::affinity_hook! {
-        fn add_then_double(x: i32) -> i32 {
-            unsafe { original(x + 1) }
-        }
+    // `inject` is only resolved when written first.
+    use crate::{affinity_hook, inject};
+
+    #[affinity_hook("", "Calculator", "AddThenDouble")]
+    fn add_then_double(x: i32) -> i32 {
+        add_then_double.original(x + 1)
     }
 
-    crate::affinity_hook! {
-        fn unit_return(_x: u8) {}
+    #[affinity_hook("", "Sink", "Consume", final)]
+    fn unit_return(_x: u8) {}
+
+    #[affinity_hook("", "Echo", "Echo", mod_id = "test-mod", before = "a", after = "b", after = "c")]
+    #[inject(Il2CppObject)]
+    /// Doc comments after #[inject] are kept.
+    fn injected_hook(x: i32) -> i32 {
+        x
     }
 
-    crate::affinity_hook! {
-        #[inject(libil2cpp::Il2CppObject)]
-        /// Doc comments after #[inject] are kept.
-        fn injected_hook(x: i32) -> i32 {
-            x
-        }
+    #[inject(Il2CppObject)]
+    #[affinity_hook("", "Echo", "Echo")]
+    fn inject_written_first(x: i32) -> i32 {
+        x
     }
 
-    crate::affinity_hook! {
-        fn forwards_method(x: usize) -> usize {
-            unsafe { original(x) }
-        }
+    #[affinity_hook("", "Probe", "Probe")]
+    fn forwards_method(x: i32) -> i32 {
+        forwards_method.original(x)
+    }
+
+    #[affinity_hook("", "Object", "Get")]
+    fn instance_method(this: &mut Il2CppObject, value: bool) -> bool {
+        let _ = this;
+        value
     }
 
     extern "C" fn double(x: i32, _method: *const MethodInfo) -> i32 {
         x * 2
     }
 
-    /// Returns the `MethodInfo` pointer it was given, as an address.
-    extern "C" fn method_address(_x: usize, method: *const MethodInfo) -> usize {
-        method as usize
+    /// Returns the `MethodInfo` pointer's low bits.
+    extern "C" fn method_low_bits(_x: i32, method: *const MethodInfo) -> i32 {
+        method as usize as i32
     }
 
     #[test]
     fn hook_calls_original_through_trampoline() {
-        // Stand in for flamingo writing the trampoline on install.
-        add_then_double::TRAMPOLINE.store(double as *mut _, Ordering::Release);
-        assert_eq!(add_then_double::hook(4, std::ptr::null()), 10);
-        assert_eq!(unsafe { add_then_double::original(4) }, 8);
+        // What flamingo does on install.
+        add_then_double.state.trampoline().store(double as *mut _, Ordering::Release);
+        assert_eq!(__affinity_hook_add_then_double(4, std::ptr::null()), 10);
+        assert_eq!(add_then_double.original(4), 8);
     }
 
     #[test]
     fn original_forwards_the_hooks_method_info() {
-        forwards_method::TRAMPOLINE.store(method_address as *mut _, Ordering::Release);
+        forwards_method.state.trampoline().store(method_low_bits as *mut _, Ordering::Release);
         let method = 0x1234 as *const MethodInfo;
-        assert_eq!(forwards_method::hook(0, method), 0x1234);
-        // Outside the hook there is no MethodInfo to forward.
-        assert_eq!(unsafe { forwards_method::original(0) }, 0);
+        assert_eq!(__affinity_hook_forwards_method(0, method), 0x1234);
+        // Null outside a hook.
+        assert_eq!(forwards_method.original(0), 0);
     }
 
     #[test]
@@ -534,21 +454,31 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "called original() while not installed")]
+    #[should_panic(expected = "affinity hook `unit_return` called original() while not installed")]
     fn original_panics_when_not_installed() {
-        unsafe { unit_return::original(1) }
-    }
-
-    /// Never called: pins the signatures the `#[inject]` form generates. (Calling
-    /// them needs the Android-only shim.)
-    #[allow(dead_code)]
-    fn inject_form_signatures() {
-        let _: fn() -> libil2cpp::Gc<libil2cpp::Il2CppObject> = injected_hook::injected;
-        let _: unsafe fn(&str, super::HookTarget) -> super::HookBuilder = injected_hook::builder;
+        unit_return.original(1);
     }
 
     #[test]
-    fn inject_form_keeps_the_body() {
-        assert_eq!(injected_hook::hook(3, std::ptr::null()), 3);
+    fn hooks_keep_their_bodies() {
+        assert_eq!(__affinity_hook_injected_hook(3, std::ptr::null()), 3);
+        assert_eq!(__affinity_hook_inject_written_first(5, std::ptr::null()), 5);
+        let mut object = std::mem::MaybeUninit::<Il2CppObject>::zeroed();
+        let this = Some(unsafe { object.assume_init_mut() });
+        assert!(__affinity_hook_instance_method(this, true, std::ptr::null()));
+    }
+
+    /// Never called (needs the Android shim); pins the generated API.
+    #[allow(dead_code)]
+    fn generated_api() {
+        let _: fn(&'static InjectedHookHook) -> libil2cpp::Gc<Il2CppObject> = InjectedHookHook::injected;
+        let _: fn(&'static InjectedHookHook) -> crate::Result<super::HookBuilder> = InjectedHookHook::builder;
+        let _: unsafe fn(&'static AddThenDoubleHook, super::HookTarget) -> super::HookBuilder =
+            AddThenDoubleHook::builder_for;
+        let _: fn(
+            &'static UnitReturnHook,
+            &mut crate::zenject::DiContainer,
+        ) -> crate::Result<super::HookHandle> = UnitReturnHook::install;
+        let _: fn(&InstanceMethodHook, &mut Il2CppObject, bool) -> bool = InstanceMethodHook::original;
     }
 }

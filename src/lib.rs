@@ -12,8 +12,8 @@
 //!   [`Error`].
 //! * [`zenject`]: the Zenject types Lapiz hands to callbacks, as libil2cpp
 //!   reference types.
-//! * [`affinity`] and [`affinity_hook!`]: hooks that install and uninstall with
-//!   a Zenject container.
+//! * [`affinity`] and [`#[affinity_hook]`](affinity_hook): hooks that install
+//!   and uninstall with a Zenject container.
 //!
 //! ```no_run
 //! use lapiz_rs::{Location, Zenjector};
@@ -31,6 +31,10 @@
 //! process, so they must be `Fn + Send + Sync + 'static`. A panic inside a
 //! callback aborts.
 
+// Lets the macros' `::lapiz_rs` paths resolve inside this crate.
+extern crate self as lapiz_rs;
+
+pub use lapiz_rs_macros::{affinity_hook, inject};
 pub use libil2cpp;
 
 pub mod lapiz_raw;

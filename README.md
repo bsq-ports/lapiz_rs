@@ -67,7 +67,7 @@ Each file in `examples/` is a complete mod that uses scotland2_rs for `setup` an
 | Example | Shows |
 | --- | --- |
 | [`zenjector`](examples/zenjector.rs) | Install callbacks at a `Location` and next to a game installer, `expose` and `mutate` on the gameplay HUD, and calling C# methods on the container through libil2cpp |
-| [`affinity`](examples/affinity.rs) | Two hooks on `PauseController.Pause` that exist only during a level: one with `#[inject(T)]`, one ordered with `final_hook` |
+| [`affinity`](examples/affinity.rs) | Two hooks on `PauseController.Pause` that exist only during a level: one with `#[inject(T)]`, one targeted by path and marked `final` |
 | [`redecorate`](examples/redecorate.rs) | Lapiz's `BasicNoteRegistration` in Rust: shrink every normal note's prefab, passing a `Vector3` to C# |
 
 ```sh
@@ -79,32 +79,26 @@ The examples only build for Android.
 
 ### Affinity hooks
 
-Affinity hooks install when their container is ready and uninstall when it is disposed, and order themselves against other mods' hooks through flamingo. `affinity_hook!` is the Rust form of `MAKE_AFFINITY_HOOK`:
+Affinity hooks install when their container is ready and uninstall when it is disposed. `#[affinity_hook]` works like quest-hook-rs's `#[hook]` and maps to `MAKE_AFFINITY_HOOK`:
 
 ```rust
-use lapiz_rs::{affinity::HookTarget, libil2cpp::Il2CppObject};
+use lapiz_rs::affinity_hook;
 
-lapiz_rs::affinity_hook! {
-    #[inject(GameplayCoreSceneSetupData)] // optional: MAKE_AFFINITY_HOOK_INJECTED
-    fn on_destroy(this: *mut Il2CppObject) {
-        let setup = injected(); // Gc<GameplayCoreSceneSetupData>
-        unsafe { original(this) }
-    }
+#[affinity_hook("", "PauseController", "Pause", after = "other-mod")]
+#[inject(GameplayCoreSceneSetupData)] // optional: MAKE_AFFINITY_HOOK_INJECTED
+fn pause(this: &mut PauseController) {
+    let setup = pause.injected(); // Gc<GameplayCoreSceneSetupData>
+    pause.original(this)
 }
 
-zenjector.install(Location::GAME_CORE, move |container| {
-    // SAFETY: on_destroy has exactly the target method's signature.
-    unsafe { on_destroy::builder("my-mod", HookTarget::Method(method_info)) }
-        .after("other-mod")
-        .install(container)
-        .unwrap();
+zenjector.install(Location::GAME_CORE, |container| {
+    pause.install(container).unwrap();
 })?;
 ```
 
-- Invoke the macro at module level, and put `#[inject(T)]` before any other attribute.
-- Nothing checks the hook's signature against the target, unlike `MAKE_AFFINITY_HOOK_MATCH`, which is why `builder` is `unsafe`.
-- Write the C# signature: `this` first for instance methods, then the parameters. The macro adds il2cpp's trailing `const MethodInfo*` to the native hook and passes it on to `original`.
-- Get the `&'static MethodInfo` from libil2cpp, for example `Il2CppClass::find_method`.
+- Target a method by `"Namespace", "Class", "Method"` or by path (`PauseController::Pause`), which is type-checked at compile time.
+- Options: `before = ...`, `after = ...`, `final`, `mod_id = ...` and `version = ...`. `mod_id` and `version` default to the package's.
+- Write the C# signature, `this` first. `install` checks it against the method, like `MAKE_AFFINITY_HOOK_MATCH`. The trailing `MethodInfo*` is handled for you.
 - If flamingo refuses the hook when Zenject installs it, Lapiz aborts the game.
 - quest-hook-rs hooks share flamingo's ordering with affinity hooks when quest-hook-rs uses its `flamingo` backend.
 
