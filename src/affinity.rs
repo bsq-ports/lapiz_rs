@@ -276,17 +276,31 @@ impl HookHandle {
 /// Declares an affinity hook: Lapiz's `MAKE_AFFINITY_HOOK`, or with
 /// `#[inject(T)]`, `MAKE_AFFINITY_HOOK_INJECTED`.
 ///
-/// ```ignore
+/// ```no_run
+/// use lapiz_rs::libil2cpp::{Il2CppObject, MethodInfo, unsafe_impl_reference_type};
+///
+/// #[repr(C)]
+/// pub struct PauseController { object: Il2CppObject }
+/// unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for PauseController.object => PauseController);
+///
+/// #[repr(C)]
+/// pub struct GameplayCoreSceneSetupData { object: Il2CppObject }
+/// unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for GameplayCoreSceneSetupData.object => GameplayCoreSceneSetupData);
+///
 /// lapiz_rs::affinity_hook! {
 ///     #[inject(GameplayCoreSceneSetupData)] // optional; must come first
 ///     /// Other attributes and docs.
-///     pub fn name(arg: Type, ...) -> Ret {
-///         // `original(args...)` calls the next hook or the original function.
+///     pub fn pause(this: &mut PauseController, method: *const MethodInfo) {
 ///         // `injected()` returns the injected `Gc<T>` (only with #[inject]).
-///         unsafe { original(arg, ...) }
+///         let _setup = injected();
+///         // `original(args...)` calls the next hook or the original function.
+///         unsafe { original(this, method) }
 ///     }
 /// }
+/// # fn main() {}
 /// ```
+///
+/// See `examples/affinity.rs` for installing it.
 ///
 /// This expands to a module `name` with:
 ///

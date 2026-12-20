@@ -60,7 +60,22 @@ zenjector.install(Location::PLAYER, |container| {
 })?;
 ```
 
-See `example/` for a complete mod that also uses scotland2_rs for `setup`.
+## Examples
+
+Each file in `examples/` is a complete mod that uses scotland2_rs for `setup` and logs to logcat (`adb logcat -s <mod id>`):
+
+| Example | Shows |
+| --- | --- |
+| [`zenjector`](examples/zenjector.rs) | Install callbacks at a `Location` and next to a game installer, `expose` and `mutate` on the gameplay HUD, and calling C# methods on the container through libil2cpp |
+| [`affinity`](examples/affinity.rs) | Two hooks on `PauseController.Pause` that exist only during a level: one with `#[inject(T)]`, one ordered with `final_hook` |
+| [`redecorate`](examples/redecorate.rs) | Lapiz's `BasicNoteRegistration` in Rust: shrink every normal note's prefab, passing a `Vector3` to C# |
+
+```sh
+cargo ndk -t arm64-v8a build --release --examples
+# target/aarch64-linux-android/release/examples/lib<name>.so
+```
+
+The examples only build for Android.
 
 ### Affinity hooks
 
