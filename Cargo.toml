@@ -1,0 +1,26 @@
+[package]
+name = "lapiz_rs"
+version = "0.1.0"
+edition = "2024"
+description = "Rust bindings for Lapiz, the Zenject utility library for Beat Saber on Quest"
+links = "lapiz"
+
+[dependencies]
+
+[lib]
+crate-type = ["lib"]
+
+[workspace]
+members = ["example"]
+
+[features]
+default = ["link"]
+# Compile the C shim and link liblapiz.so (and its dependencies). Only takes
+# effect when building for Android.
+link = []
+
+[build-dependencies]
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
+cc = "1.2"
+serde_json = "1"
+quest_build_helper = { git = "https://github.com/QuestPackageManager/quest-hook-rs.git", branch = "master", package = "quest_build_helper" }
