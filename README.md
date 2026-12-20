@@ -110,3 +110,7 @@ zenjector.install(Location::GAME_CORE, |container| {
 ## Not covered
 
 - `MainThreadScheduler::Schedule`: not exported from `liblapiz.so`.
+
+## License
+
+MIT, like Lapiz. See [LICENSE](LICENSE).

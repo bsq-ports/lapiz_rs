@@ -3,6 +3,7 @@ name = "lapiz_rs"
 version = "0.1.0"
 edition = "2024"
 description = "Rust bindings for Lapiz, the Zenject utility library for Beat Saber on Quest"
+license = "MIT"
 links = "lapiz"
 
 [dependencies]
