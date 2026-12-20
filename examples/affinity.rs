@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use lapiz_rs::{
     Location,
     affinity::HookTarget,
-    libil2cpp::{Il2CppObject, MethodInfo, Type, unsafe_impl_reference_type},
+    libil2cpp::{Il2CppObject, Type, unsafe_impl_reference_type},
 };
 use tracing::{error, info};
 
@@ -41,23 +41,23 @@ unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for GameplayCoreSceneSetupDat
 
 static PAUSES: AtomicU32 = AtomicU32::new(0);
 
-// An il2cpp instance method's native signature is (this, arguments...,
-// const MethodInfo*). `Pause` takes no arguments.
+// Hooks take the C# signature: `this`, then the method's parameters.
+// `PauseController.Pause()` has none.
 lapiz_rs::affinity_hook! {
     #[inject(GameplayCoreSceneSetupData)]
     /// Logs each pause along with the level's setup data.
-    fn log_pause(this: &mut PauseController, method: *const MethodInfo) {
+    fn log_pause(this: &mut PauseController) {
         info!("paused; setup data at {:p}", injected().get_pointer());
-        unsafe { original(this, method) }
+        unsafe { original(this) }
     }
 }
 
 lapiz_rs::affinity_hook! {
     /// Counts pauses in the current level.
-    fn count_pauses(this: &mut PauseController, method: *const MethodInfo) {
+    fn count_pauses(this: &mut PauseController) {
         let count = PAUSES.fetch_add(1, Ordering::Relaxed) + 1;
         info!("pause #{count} this level");
-        unsafe { original(this, method) }
+        unsafe { original(this) }
     }
 }
 
@@ -78,7 +78,7 @@ fn install() -> lapiz_rs::Result<()> {
         };
         PAUSES.store(0, Ordering::Relaxed);
 
-        // SAFETY: both hooks have Pause's native signature.
+        // SAFETY: both hooks have Pause's signature.
         let log = unsafe { log_pause::builder(&MOD_INFO.id, HookTarget::Method(pause)) }
             // Let a hypothetical HUD mod see the pause first.
             .after("some-hud-mod")

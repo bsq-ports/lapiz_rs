@@ -15,9 +15,9 @@
 //! use lapiz_rs::libil2cpp::{Il2CppObject, MethodInfo};
 //!
 //! lapiz_rs::affinity_hook! {
-//!     fn game_core_on_destroy(this: *mut Il2CppObject, method: *const MethodInfo) {
+//!     fn game_core_on_destroy(this: *mut Il2CppObject) {
 //!         // Runs only while a level is loaded.
-//!         unsafe { original(this, method) }
+//!         unsafe { original(this) }
 //!     }
 //! }
 //!
@@ -34,10 +34,13 @@
 //! # fn main() { let _ = late_load; }
 //! ```
 //!
+//! A hook's signature is the C# method's: `this` first for instance methods,
+//! then the method's parameters. il2cpp's native functions also take a
+//! trailing `const MethodInfo*`; the macro adds and forwards it for you.
+//!
 //! Unlike Lapiz's `MAKE_AFFINITY_HOOK_MATCH`, nothing checks the hook's
 //! signature against the target method: a mismatch builds fine and crashes in
-//! game. For il2cpp methods, remember the trailing `*const MethodInfo` argument
-//! and the leading `this` on instance methods.
+//! game.
 
 use std::{
     ffi::c_void,
@@ -52,7 +55,8 @@ use crate::{Result, class, error::check_ptr, lapiz_raw as raw, zenject::DiContai
 /// What an affinity hook replaces.
 #[derive(Debug, Clone, Copy)]
 pub enum HookTarget {
-    /// A native function address.
+    /// A native function address. It is called with the il2cpp convention:
+    /// the hook's parameters plus a trailing `const MethodInfo*`.
     Address(*mut c_void),
     /// An il2cpp method; its `methodPointer` is hooked.
     Method(&'static MethodInfo),
@@ -273,11 +277,50 @@ impl HookHandle {
     }
 }
 
+/// Support code for [`affinity_hook!`]. Not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    use std::cell::Cell;
+
+    use libil2cpp::MethodInfo;
+
+    thread_local! {
+        static CURRENT_METHOD: Cell<*const MethodInfo> = const { Cell::new(std::ptr::null()) };
+    }
+
+    /// Records the `MethodInfo` a hook was called with until the guard drops.
+    pub struct MethodScope {
+        previous: *const MethodInfo,
+    }
+
+    impl Drop for MethodScope {
+        fn drop(&mut self) {
+            CURRENT_METHOD.with(|current| current.set(self.previous));
+        }
+    }
+
+    pub fn enter(method: *const MethodInfo) -> MethodScope {
+        MethodScope {
+            previous: CURRENT_METHOD.with(|current| current.replace(method)),
+        }
+    }
+
+    /// The `MethodInfo` of the innermost running hook on this thread, or null.
+    pub fn current_method() -> *const MethodInfo {
+        CURRENT_METHOD.with(Cell::get)
+    }
+}
+
 /// Declares an affinity hook: Lapiz's `MAKE_AFFINITY_HOOK`, or with
 /// `#[inject(T)]`, `MAKE_AFFINITY_HOOK_INJECTED`.
 ///
+/// Write the C# method's signature: `this` first for instance methods, then
+/// its parameters. il2cpp passes native methods a trailing `const MethodInfo*`;
+/// the generated `hook` takes it, and `original` passes it on, so it never
+/// appears in your code.
+///
 /// ```no_run
-/// use lapiz_rs::libil2cpp::{Il2CppObject, MethodInfo, unsafe_impl_reference_type};
+/// use lapiz_rs::libil2cpp::{Il2CppObject, unsafe_impl_reference_type};
 ///
 /// #[repr(C)]
 /// pub struct PauseController { object: Il2CppObject }
@@ -290,11 +333,11 @@ impl HookHandle {
 /// lapiz_rs::affinity_hook! {
 ///     #[inject(GameplayCoreSceneSetupData)] // optional; must come first
 ///     /// Other attributes and docs.
-///     pub fn pause(this: &mut PauseController, method: *const MethodInfo) {
+///     pub fn pause(this: &mut PauseController) {
 ///         // `injected()` returns the injected `Gc<T>` (only with #[inject]).
 ///         let _setup = injected();
 ///         // `original(args...)` calls the next hook or the original function.
-///         unsafe { original(this, method) }
+///         unsafe { original(this) }
 ///     }
 /// }
 /// # fn main() {}
@@ -304,9 +347,11 @@ impl HookHandle {
 ///
 /// This expands to a module `name` with:
 ///
-/// * `hook`: the `extern "C"` replacement function, containing the body.
-/// * `unsafe fn original(...)`: calls the trampoline. Panics if the hook is
-///   not installed.
+/// * `hook`: the `extern "C"` replacement function, containing the body. It
+///   takes your parameters plus il2cpp's trailing `*const MethodInfo`.
+/// * `unsafe fn original(...)`: calls the trampoline with your arguments and
+///   the `MethodInfo` this hook received (null when called outside the hook).
+///   Panics if the hook is not installed.
 /// * `TRAMPOLINE`: where flamingo stores the next function in the chain.
 /// * `fn injected() -> Gc<T>`: with `#[inject(T)]`, the injected object, or
 ///   null while the hook is not installed.
@@ -344,7 +389,13 @@ macro_rules! affinity_hook {
                 ::std::sync::atomic::AtomicPtr::new(::std::ptr::null_mut());
 
             /// The replacement function flamingo installs.
-            pub extern "C" fn hook($($arg: $ty),*) $(-> $ret)? $body
+            pub extern "C" fn hook(
+                $($arg: $ty,)*
+                method: *const $crate::libil2cpp::MethodInfo,
+            ) $(-> $ret)? {
+                let _method_scope = $crate::affinity::__private::enter(method);
+                $body
+            }
 
             /// Calls the next hook in the chain, or the original function.
             ///
@@ -361,9 +412,12 @@ macro_rules! affinity_hook {
                 );
                 // SAFETY: flamingo stored the address of a function with this
                 // signature, since `hook` has it and both share a target.
-                let original: unsafe extern "C" fn($($ty),*) $(-> $ret)? =
+                let original: unsafe extern "C" fn(
+                    $($ty,)*
+                    *const $crate::libil2cpp::MethodInfo,
+                ) $(-> $ret)? =
                     unsafe { ::std::mem::transmute::<*mut ::std::ffi::c_void, _>(ptr) };
-                unsafe { original($($arg),*) }
+                unsafe { original($($arg,)* $crate::affinity::__private::current_method()) }
             }
 
             $(
@@ -380,9 +434,13 @@ macro_rules! affinity_hook {
             /// Starts installing this hook for the mod `mod_id`.
             ///
             /// # Safety
-            /// `target` must be valid and have exactly this hook's signature.
+            /// `target` must be valid, take this hook's parameters, and use
+            /// il2cpp's convention (a trailing `const MethodInfo*`).
             pub unsafe fn builder(mod_id: &str, target: $crate::affinity::HookTarget) -> $crate::affinity::HookBuilder {
-                let hook_fn: extern "C" fn($($ty),*) $(-> $ret)? = hook;
+                let hook_fn: extern "C" fn(
+                    $($ty,)*
+                    *const $crate::libil2cpp::MethodInfo,
+                ) $(-> $ret)? = hook;
                 let builder = unsafe {
                     $crate::affinity::HookBuilder::new(
                         stringify!($name),
@@ -411,6 +469,8 @@ macro_rules! affinity_hook {
 mod tests {
     use std::sync::atomic::Ordering;
 
+    use libil2cpp::MethodInfo;
+
     crate::affinity_hook! {
         fn add_then_double(x: i32) -> i32 {
             unsafe { original(x + 1) }
@@ -429,16 +489,48 @@ mod tests {
         }
     }
 
-    extern "C" fn double(x: i32) -> i32 {
+    crate::affinity_hook! {
+        fn forwards_method(x: usize) -> usize {
+            unsafe { original(x) }
+        }
+    }
+
+    extern "C" fn double(x: i32, _method: *const MethodInfo) -> i32 {
         x * 2
+    }
+
+    /// Returns the `MethodInfo` pointer it was given, as an address.
+    extern "C" fn method_address(_x: usize, method: *const MethodInfo) -> usize {
+        method as usize
     }
 
     #[test]
     fn hook_calls_original_through_trampoline() {
         // Stand in for flamingo writing the trampoline on install.
         add_then_double::TRAMPOLINE.store(double as *mut _, Ordering::Release);
-        assert_eq!(add_then_double::hook(4), 10);
+        assert_eq!(add_then_double::hook(4, std::ptr::null()), 10);
         assert_eq!(unsafe { add_then_double::original(4) }, 8);
+    }
+
+    #[test]
+    fn original_forwards_the_hooks_method_info() {
+        forwards_method::TRAMPOLINE.store(method_address as *mut _, Ordering::Release);
+        let method = 0x1234 as *const MethodInfo;
+        assert_eq!(forwards_method::hook(0, method), 0x1234);
+        // Outside the hook there is no MethodInfo to forward.
+        assert_eq!(unsafe { forwards_method::original(0) }, 0);
+    }
+
+    #[test]
+    fn method_scopes_nest() {
+        let outer = 0x10 as *const MethodInfo;
+        let inner = 0x20 as *const MethodInfo;
+        let _outer = super::__private::enter(outer);
+        {
+            let _inner = super::__private::enter(inner);
+            assert_eq!(super::__private::current_method(), inner);
+        }
+        assert_eq!(super::__private::current_method(), outer);
     }
 
     #[test]
@@ -457,6 +549,6 @@ mod tests {
 
     #[test]
     fn inject_form_keeps_the_body() {
-        assert_eq!(injected_hook::hook(3), 3);
+        assert_eq!(injected_hook::hook(3, std::ptr::null()), 3);
     }
 }

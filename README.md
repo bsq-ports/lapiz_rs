@@ -82,13 +82,13 @@ The examples only build for Android.
 Affinity hooks install when their container is ready and uninstall when it is disposed, and order themselves against other mods' hooks through flamingo. `affinity_hook!` is the Rust form of `MAKE_AFFINITY_HOOK`:
 
 ```rust
-use lapiz_rs::{affinity::HookTarget, libil2cpp::{Il2CppObject, MethodInfo}};
+use lapiz_rs::{affinity::HookTarget, libil2cpp::Il2CppObject};
 
 lapiz_rs::affinity_hook! {
     #[inject(GameplayCoreSceneSetupData)] // optional: MAKE_AFFINITY_HOOK_INJECTED
-    fn on_destroy(this: *mut Il2CppObject, method: *const MethodInfo) {
+    fn on_destroy(this: *mut Il2CppObject) {
         let setup = injected(); // Gc<GameplayCoreSceneSetupData>
-        unsafe { original(this, method) }
+        unsafe { original(this) }
     }
 }
 
@@ -102,7 +102,8 @@ zenjector.install(Location::GAME_CORE, move |container| {
 ```
 
 - Invoke the macro at module level, and put `#[inject(T)]` before any other attribute.
-- Nothing checks the hook's signature against the target, unlike `MAKE_AFFINITY_HOOK_MATCH`, which is why `builder` is `unsafe`. il2cpp methods take a trailing `*const MethodInfo`, and instance methods a leading `this`.
+- Nothing checks the hook's signature against the target, unlike `MAKE_AFFINITY_HOOK_MATCH`, which is why `builder` is `unsafe`.
+- Write the C# signature: `this` first for instance methods, then the parameters. The macro adds il2cpp's trailing `const MethodInfo*` to the native hook and passes it on to `original`.
 - Get the `&'static MethodInfo` from libil2cpp, for example `Il2CppClass::find_method`.
 - If flamingo refuses the hook when Zenject installs it, Lapiz aborts the game.
 - quest-hook-rs hooks share flamingo's ordering with affinity hooks when quest-hook-rs uses its `flamingo` backend.
