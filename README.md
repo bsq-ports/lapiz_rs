@@ -26,6 +26,14 @@ cargo ndk -t arm64-v8a build --release   # or: qpm2 s build
 
 To reuse an existing restore instead of running `qpm2 restore`, set `LAPIZ_QPM_DIR` to the directory that holds its `toolchain.json` and `extern/`.
 
+## Features
+
+| Feature | Effect |
+| --- | --- |
+| `link` (default) | Compiles the C shim and links Lapiz's shared libraries. Only takes effect on Android. |
+| `async` (default) | The `task`, `coroutine` and `exception` modules, and the C# types they need in `bs_cordl`. Without it only `System.Exception` (used by `Error`) is generated. |
+| `tokio` | `task::tokio_builder`, for a Tokio runtime whose threads are attached to IL2CPP. Implies `async`. |
+
 ## Usage
 
 ```rust
@@ -193,7 +201,7 @@ zenjector.install(Location::APP, move |container| {
 
 ## Examples
 
-Each file in `examples/` is a complete mod that uses scotland2_rs for `setup` and logs to paper through `tracing`, which also reaches logcat (`adb logcat -s <mod id>`):
+Each file in `examples/` is a complete mod that uses scotland2_rs for `setup` and logs to paper through `tracing`, which also reaches logcat (`adb logcat -s <mod id>`). Everything but the `setup` export and logging compiles on any target, so `cargo check --examples` works on a desktop; building the mods themselves needs Android (below).
 
 | Example | Shows |
 | --- | --- |
