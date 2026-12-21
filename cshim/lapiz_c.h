@@ -51,6 +51,7 @@ typedef struct LapizObjectStateContainer LapizObjectStateContainer;       /* nat
 typedef struct LapizHookHandle LapizHookHandle;                           /* Lapiz.Affinity.HookHandle */
 typedef struct LapizInjectedSlot LapizInjectedSlot;                       /* native safe_ptr<Il2CppObject*> */
 typedef struct LapizTask LapizTask;                                       /* System.Threading.Tasks.Task */
+typedef struct LapizIEnumerator LapizIEnumerator;                         /* System.Collections.IEnumerator */
 typedef struct LapizMainThreadExecutor LapizMainThreadExecutor;           /* this mod's MainThreadExecutor */
 
 /* ---- Lapiz::Zenject::Location (bit flags) ------------------------------- */
@@ -80,6 +81,7 @@ typedef struct LapizSaberFactoryFn LapizSaberFactoryFn;
 typedef struct LapizRedecorateFn LapizRedecorateFn;
 typedef struct LapizTaskQueue LapizTaskQueue;
 typedef struct LapizTaskSignal LapizTaskSignal;
+typedef struct LapizEnumeratorState LapizEnumeratorState;
 
 typedef struct LapizInstallCallback {
     void (*invoke)(LapizInstallFn* user_data, LapizDiContainer* container);
@@ -117,6 +119,14 @@ typedef struct LapizTaskContinuation {
     const LapizTaskSignal* user_data;
     void (*drop)(const LapizTaskSignal* user_data);
 } LapizTaskContinuation;
+
+/* A Rust future as the body of a C# coroutine. */
+typedef struct LapizEnumerator {
+    /* Returns false at the end, and otherwise sets `*current` to what to yield. */
+    bool (*move_next)(LapizEnumeratorState* user_data, Il2CppObject** current);
+    LapizEnumeratorState* user_data;
+    void (*drop)(LapizEnumeratorState* user_data); /* on any thread */
+} LapizEnumerator;
 
 /* A Rust executor, owned by the il2cpp object it is installed as. */
 typedef struct LapizExecutor {
@@ -288,6 +298,12 @@ Il2CppObject* lapiz_injected_slot_get(const LapizInjectedSlot* slot);
  * that Zenject ticks and disposes. Call from a Zenject install callback. */
 bool lapiz_executor_install(LapizDiContainer* container, LapizExecutor executor);
 
+/* Makes Unity call `fixed_update` after each physics step, where it resumes
+ * WaitForFixedUpdate, and `end_of_frame` once a frame is rendered. Adds only what
+ * is missing, so call it again if something else may have replaced the player
+ * loop. Takes effect on the next frame. Main thread only. */
+bool lapiz_player_loop_install(void (*fixed_update)(void), void (*end_of_frame)(void));
+
 /* The MainThreadExecutor bound in `container` or one of its parents. NULL with
  * no error set if there is none. */
 LapizMainThreadExecutor* lapiz_executor_resolve(LapizDiContainer* container);
@@ -301,6 +317,9 @@ const LapizTaskQueue* lapiz_executor_queue(const LapizMainThreadExecutor* execut
 /* Invokes `continuation` when `task` completes, on whichever thread C# picks.
  * Also works if it has already completed. */
 bool lapiz_task_on_completed(LapizTask* task, LapizTaskContinuation continuation);
+
+/* A new C# coroutine that runs `enumerator`, which it owns. NULL on error. */
+LapizIEnumerator* lapiz_enumerator_new(LapizEnumerator enumerator);
 
 #ifdef __cplusplus
 }

@@ -57,6 +57,7 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
              |LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder\
              |LapizGameObjectCreationParameters\
              |LapizTask|LapizMainThreadExecutor|LapizTaskQueue|LapizTaskSignal\
+             |LapizIEnumerator|LapizEnumeratorState\
              |LapizInstallFn|LapizMutateFn|LapizInstantiatedFn|LapizSaberFactoryFn|LapizRedecorateFn",
         )
         .raw_line("pub use ::libil2cpp::{Il2CppClass, Il2CppObject, Il2CppReflectionType, MethodInfo};")
@@ -72,6 +73,7 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
              GameObjectCreationParameters as LapizGameObjectCreationParameters};",
         )
         .raw_line("pub use ::bs_cordl::System::Threading::Tasks::Task as LapizTask;")
+        .raw_line("pub use ::bs_cordl::System::Collections::IEnumerator as LapizIEnumerator;")
         // Rust values that the shim only passes back, so that both sides use
         // typed pointers instead of void*.
         .raw_line(
@@ -80,8 +82,9 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
              RedecorateFn as LapizRedecorateFn};",
         )
         .raw_line(
-            "pub use crate::task::{csharp::Signal as LapizTaskSignal, \
-             executor::{MainThreadExecutor as LapizMainThreadExecutor, Queue as LapizTaskQueue}};",
+            "pub use crate::{coroutine::enumerator::State as LapizEnumeratorState, \
+             task::csharp::Signal as LapizTaskSignal, \
+             task::executor::{MainThreadExecutor as LapizMainThreadExecutor, Queue as LapizTaskQueue}};",
         )
         .prepend_enum_name(false)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
