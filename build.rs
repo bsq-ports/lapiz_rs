@@ -55,7 +55,9 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
              |LapizDiContainer|LapizSceneDecoratorContext|LapizInjectContext|LapizFromBinder\
              |LapizScopeConcreteIdArgConditionCopyNonLazyBinder\
              |LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder\
-             |LapizGameObjectCreationParameters",
+             |LapizGameObjectCreationParameters\
+             |LapizTask|LapizMainThreadExecutor|LapizTaskQueue|LapizTaskSignal\
+             |LapizInstallFn|LapizMutateFn|LapizInstantiatedFn|LapizSaberFactoryFn|LapizRedecorateFn",
         )
         .raw_line("pub use ::libil2cpp::{Il2CppClass, Il2CppObject, Il2CppReflectionType, MethodInfo};")
         .raw_line("/// `System.Object[]`, as Lapiz's `ArrayW<System::Object*>`.")
@@ -68,6 +70,18 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
              NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder as \
              LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder, \
              GameObjectCreationParameters as LapizGameObjectCreationParameters};",
+        )
+        .raw_line("pub use ::bs_cordl::System::Threading::Tasks::Task as LapizTask;")
+        // Rust values that the shim only passes back, so that both sides use
+        // typed pointers instead of void*.
+        .raw_line(
+            "pub use crate::callback::{InstallFn as LapizInstallFn, MutateFn as LapizMutateFn, \
+             InstantiatedFn as LapizInstantiatedFn, SaberFactoryFn as LapizSaberFactoryFn, \
+             RedecorateFn as LapizRedecorateFn};",
+        )
+        .raw_line(
+            "pub use crate::task::{csharp::Signal as LapizTaskSignal, \
+             executor::{MainThreadExecutor as LapizMainThreadExecutor, Queue as LapizTaskQueue}};",
         )
         .prepend_enum_name(false)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
