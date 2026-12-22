@@ -23,7 +23,7 @@ bs_cordl = { git = "https://github.com/QuestPackageManager/bs-cordl-rust.git", t
 ] }
 lapiz_rs_macros = { path = "macros", version = "0.1.0" }
 # `merge_type!`: the il2cpp types behind `async` (see src/managed.rs).
-merge-rs-macros = { git = "https://github.com/QuestPackageManager/merge-rs.git", optional = true }
+merge-rs-macros = { git = "https://github.com/QuestPackageManager/merge-rs.git", rev = "c1d6496", optional = true }
 libil2cpp = { git = "https://github.com/QuestPackageManager/quest-hook-rs.git", package = "libil2cpp", features = [
     "il2cpp_v39",
 ] }
@@ -85,7 +85,7 @@ async = [
 tokio = ["async", "dep:tokio"]
 
 [build-dependencies]
-mergegen = { git = "https://github.com/QuestPackageManager/merge-rs.git", rev = "d8e5998" }
+mergegen = { git = "https://github.com/QuestPackageManager/merge-rs.git", rev = "c1d6496" }
 bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
 cc = "1.2"
 serde_json = "1"
@@ -134,10 +134,3 @@ required-features = ["tokio"]
 name = "coroutines"
 crate-type = ["cdylib"]
 required-features = ["tokio"]
-
-# TEMPORARY: merge-rs's `feat/type-impl` (libil2cpp `Type` impls and
-# `runtime_namespace` from `merge_type!`), until it is pushed. Then bump the
-# revs above and remove this.
-[patch."https://github.com/QuestPackageManager/merge-rs.git"]
-merge-rs-macros = { path = "../merge-rs-type-impl/macros" }
-mergegen = { path = "../merge-rs-type-impl" }
