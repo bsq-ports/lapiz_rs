@@ -5,8 +5,8 @@ use libil2cpp::{Il2CppArray, Il2CppObject, NonNullGc, RefType, Type};
 use crate::{
     Location, Result, callback, class,
     lapiz_raw as raw,
-    zenject::{DiContainer, SceneDecoratorContext},
 };
+use bs_cordl::Zenject::{DiContainer, SceneDecoratorContext};
 
 /// A mod's handle for installing Zenject bindings: `Lapiz::Zenject::Zenjector`.
 ///

@@ -1,45 +1,128 @@
-//! Waits for moments within a frame, without a coroutine.
-//!
-//! Unity runs each frame as a list of steps, the player loop. This adds two steps
-//! of its own, which poll the tasks that wait for that moment:
+//! The player-loop runtime: futures polled from steps that it adds to Unity's
+//! player loop, with no Zenject container. C#'s UniTask works the same way.
 //!
 //! ```text
-//!  ├─ physics ─┬─ update ─────── render ─┬─ present ─┤ next frame
-//!              │      │                  │
-//!     fixed_update  executor's tick   end_of_frame
+//!  ├─ physics ─┬─ update ───────┬─ render ─┬─ present ─┤ next frame
+//!              │                │          │
+//!     fixed_update            update     end_of_frame
+//!   wait_for_fixed_update   spawned     wait_for_end_of_frame
+//!   continues               tasks run   continues
 //! ```
 //!
-//! C#'s UniTask works the same way. The player loop belongs to the whole game, so
-//! another mod can replace it with a copy that lacks these steps. The executor's
-//! tick notices when `end_of_frame` stops running, and adds them again.
+//! The steps are typed with this mod's `LapizRs.<mod>.Callback` class, which is
+//! how [`PlayerLoopExecutor::install`] finds them again. The player loop belongs
+//! to the whole game, so if another mod replaces it, call `install` again.
 
 use std::{
-    future::poll_fn,
-    mem,
+    future::{Future, poll_fn},
+    mem, ptr,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
-use super::executor;
-use crate::{Error, Result, lapiz_raw as raw, signal::Signal};
+use bs_cordl::{
+    System::{IntPtr, Type as SystemType},
+    UnityEngine::{
+        LowLevel::{PlayerLoop, PlayerLoopSystem},
+        PlayerLoop::{
+            FixedUpdate_ScriptRunDelayedFixedFrameRate, PostLateUpdate_PlayerSendFrameComplete,
+            Update_ScriptRunBehaviourUpdate,
+        },
+    },
+};
+use libil2cpp::{Gc, Il2CppArray, Type, write_barrier};
+
+use super::{
+    JoinHandle,
+    queue::{self, Queue},
+};
+use crate::{
+    Error, Result,
+    managed::{self, system_type},
+    signal::Signal,
+};
+
+/// Runs futures on the Unity main thread, from the player loop, for as long as
+/// the game runs: the runtime that needs no Zenject container.
+///
+/// This is a handle: clones share one executor per mod, and any thread may use
+/// them. [`install`](Self::install) it in your mod's scotland2 `load`, then
+/// [`get`](Self::get) it from anywhere.
+///
+/// Installing it also sets up [`wait_for_end_of_frame`] and
+/// [`wait_for_fixed_update`].
+///
+/// ```no_run
+/// use lapiz_rs::task::{self, PlayerLoopExecutor};
+///
+/// // In scotland2's `load`.
+/// let main = PlayerLoopExecutor::install()?;
+/// main.spawn(async {
+///     task::wait_for_end_of_frame().await?;
+///     // The frame is rendered: read the screen here.
+///     Ok::<_, lapiz_rs::Error>(())
+/// });
+/// # Ok::<_, lapiz_rs::Error>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct PlayerLoopExecutor(Arc<Queue>);
+
+impl PlayerLoopExecutor {
+    /// Adds this mod's steps to the player loop, unless they are there already,
+    /// and returns the executor. Call it in your mod's scotland2 `load`, or later
+    /// on the Unity main thread. The steps run from the next frame on.
+    pub fn install() -> Result<Self> {
+        insert_steps()?;
+        INSTALLED.store(true, Ordering::Release);
+        Ok(Self(Arc::clone(&QUEUE)))
+    }
+
+    /// The executor, once [`install`](Self::install) has succeeded. Any thread.
+    pub fn get() -> Option<Self> {
+        INSTALLED.load(Ordering::Acquire).then(|| Self(Arc::clone(&QUEUE)))
+    }
+
+    /// Starts `future` on the main thread. It is first polled in the next update
+    /// step.
+    ///
+    /// A panic inside the future aborts the game.
+    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        JoinHandle(Some(queue::start(&self.0, future)))
+    }
+
+    /// Runs `future` on the main thread and returns its output to the caller,
+    /// which may be on any runtime.
+    ///
+    /// Unlike with [`spawn`](Self::spawn), dropping the returned future cancels
+    /// the work.
+    pub async fn run<F>(&self, future: F) -> Result<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        queue::start(&self.0, future).await.ok_or_else(queue::cancelled)
+    }
+}
 
 /// Waits until Unity has rendered the current frame, just before it is shown. Use
 /// it to read the screen.
 ///
-/// A [`UnityExecutor`](super::UnityExecutor) task continues at that moment, not
-/// on the next frame, so it can do what a coroutine does after C#'s
+/// A task of either executor continues at that moment, not on the next frame,
+/// so it can do what a coroutine does after C#'s
 /// `yield return new WaitForEndOfFrame()`. It needs no game object, and any number
 /// of these waits can run at once. If the task awaits something else, such as a
 /// join handle whose task waits for this, it continues on the next frame.
 ///
 /// On another runtime this works too, but the frame does not wait for it.
 ///
-/// Fails if this mod has never [installed](super::UnityExecutor::install) an
-/// executor, which is what sets this up. The first wait may take a frame longer.
-/// In a coroutine, use
-/// [`coroutine::wait_for_end_of_frame`](crate::coroutine::wait_for_end_of_frame).
+/// Fails unless [`PlayerLoopExecutor::install`] has succeeded. In a coroutine,
+/// use [`coroutine::wait_for_end_of_frame`](crate::coroutine::wait_for_end_of_frame).
 pub async fn wait_for_end_of_frame() -> Result<()> {
     require_installed()?;
     END_OF_FRAME.wait().await;
@@ -57,46 +140,68 @@ pub async fn wait_for_fixed_update() -> Result<()> {
     Ok(())
 }
 
-/// Adds the steps to the player loop. If that fails, the waits give the error.
-/// Main thread only.
-pub(super) fn install() {
-    extern "C" fn fixed_update() {
-        FIXED_UPDATE.run();
-    }
-    extern "C" fn end_of_frame() {
-        TICKS.store(0, Ordering::Relaxed);
-        END_OF_FRAME.run();
-    }
-    let result = raw::safe::player_loop_install(fixed_update, end_of_frame);
-    *INSTALLED.lock().unwrap() = Some(result);
-}
+/// Whether [`PlayerLoopExecutor::install`] has succeeded.
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// Adds the steps again if they are gone. Executors call this once per frame.
-pub(super) fn check() {
-    if TICKS.fetch_add(1, Ordering::Relaxed) >= MAX_TICKS {
-        TICKS.store(0, Ordering::Relaxed);
-        install();
-    }
-}
+/// The tasks of this mod's `PlayerLoopExecutor`.
+static QUEUE: LazyLock<Arc<Queue>> = LazyLock::new(Arc::default);
 
 static FIXED_UPDATE: Step = Step::new();
 static END_OF_FRAME: Step = Step::new();
 
-/// The result of the last [`install`], if any.
-static INSTALLED: Mutex<Option<Result<()>>> = Mutex::new(None);
-
-/// Executor ticks since the last end of a frame. Normally one per executor.
-static TICKS: AtomicU32 = AtomicU32::new(0);
-
-/// More than there are executors, so that this only triggers when the steps are
-/// gone. Looking for them is slow, so do not do it every frame.
-const MAX_TICKS: u32 = 60;
-
 fn require_installed() -> Result<()> {
-    let installed = INSTALLED.lock().unwrap().clone();
-    installed.unwrap_or_else(|| {
-        Err(Error::new("waiting for a moment in the frame needs `UnityExecutor::install` first"))
-    })
+    match INSTALLED.load(Ordering::Acquire) {
+        true => Ok(()),
+        false => Err(Error::new("waiting for a moment in the frame needs `PlayerLoopExecutor::install`")),
+    }
+}
+
+/// Adds the missing steps to a copy of the player loop, and makes Unity use it.
+fn insert_steps() -> Result<()> {
+    let own = system_type::<managed::Callback>();
+    let mut root = PlayerLoop::GetCurrentPlayerLoop()?;
+    insert_after::<FixedUpdate_ScriptRunDelayedFixedFrameRate>(&mut root, own, || FIXED_UPDATE.run())?;
+    insert_after::<Update_ScriptRunBehaviourUpdate>(&mut root, own, || QUEUE.run())?;
+    insert_after::<PostLateUpdate_PlayerSendFrameComplete>(&mut root, own, || END_OF_FRAME.run())?;
+    PlayerLoop::SetPlayerLoop(root).map_err(Error::from)
+}
+
+/// Inserts a step of type `own` that calls `step` right after `Anchor`, unless
+/// `Anchor`'s phase has one already.
+fn insert_after<Anchor: Type>(root: &mut PlayerLoopSystem, own: Gc<SystemType>, step: fn()) -> Result<()> {
+    let anchor = system_type::<Anchor>();
+    let phases = root.subSystemList.as_mut().ok_or_else(|| Error::new("the player loop is empty"))?;
+    for phase in phases.as_mut_slice() {
+        let Some(systems) = phase.subSystemList.as_ref().map(|list| list.as_slice()) else { continue };
+        let Some(i) = systems.iter().position(|system| is(system, anchor)) else { continue };
+        if systems.iter().any(|system| is(system, own)) {
+            return Ok(());
+        }
+
+        // A GC root until the array holds it.
+        let function = managed::update_function(step)?.into_safe_ptr();
+        let null = || IntPtr { m_value: Gc::null() };
+        // The new array stores the copies with write barriers.
+        let mut longer = systems.to_vec();
+        longer.insert(i + 1, PlayerLoopSystem {
+            _cordl_type: own,
+            subSystemList: Gc::null(),
+            updateDelegate: function.as_gc(),
+            // Unity calls these if they are not null.
+            updateFunction: null(),
+            loopConditionFunction: null(),
+        });
+        phase.subSystemList = Il2CppArray::new(longer);
+        // `phase` is itself an element of a managed array.
+        write_barrier(phase);
+        return Ok(());
+    }
+    Err(Error::new(format!("the player loop has no {}", Anchor::class())))
+}
+
+fn is(system: &PlayerLoopSystem, ty: Gc<SystemType>) -> bool {
+    // IL2CPP has one `System.Type` object per type.
+    ptr::eq(system._cordl_type.get_pointer(), ty.get_pointer())
 }
 
 /// A moment in the frame, and who waits for it.
@@ -118,7 +223,7 @@ impl Step {
     fn run(&self) {
         let waiting = mem::take(&mut *self.0.lock().unwrap());
         if !waiting.is_empty() {
-            executor::run_woken(|| waiting.iter().for_each(|signal| signal.finish()));
+            queue::run_woken(|| waiting.iter().for_each(|signal| signal.finish()));
         }
     }
 }

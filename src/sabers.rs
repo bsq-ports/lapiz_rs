@@ -7,8 +7,8 @@ use libil2cpp::{Gc, Il2CppClass, Il2CppObject, NonNullGc, RefType, Type};
 use crate::{
     Result, callback, class,
     lapiz_raw as raw,
-    zenject::DiContainer,
 };
+use bs_cordl::Zenject::DiContainer;
 
 const NAMESPACE: &str = "";
 const SABER_MODEL_CONTROLLER: &str = "SaberModelController";

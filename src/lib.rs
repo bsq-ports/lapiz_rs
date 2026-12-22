@@ -10,8 +10,8 @@
 //!   parameter, these take a [`libil2cpp::Type`] from quest-hook-rs, and
 //!   Lapiz's compile-time type constraints become runtime checks that return
 //!   [`Error`].
-//! * [`zenject`]: the Zenject types Lapiz hands to callbacks, as libil2cpp
-//!   reference types.
+//!   The Zenject types it hands to callbacks are bs_cordl's
+//!   (`bs_cordl::Zenject::DiContainer` and so on), with their C# methods.
 //! * [`affinity`] and [`#[affinity_hook]`](affinity_hook): hooks that install
 //!   and uninstall with a Zenject container.
 //! * [`task`]: async Rust on the Unity main thread, and C# `Task`s as futures
@@ -59,13 +59,14 @@ mod error;
 pub mod exception;
 pub mod extensions;
 mod location;
+#[cfg(feature = "async")]
+mod managed;
 pub mod objects;
 pub mod sabers;
 #[cfg(feature = "async")]
 mod signal;
 #[cfg(feature = "async")]
 pub mod task;
-pub mod zenject;
 mod zenjector;
 
 pub use error::{Error, Result};

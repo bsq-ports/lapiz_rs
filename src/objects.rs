@@ -7,8 +7,8 @@ use libil2cpp::{Gc, Il2CppObject, RefType, Type};
 use crate::{
     Result, callback, class,
     lapiz_raw as raw,
-    zenject::DiContainer,
 };
+use bs_cordl::Zenject::DiContainer;
 
 /// A snapshot of a transform's children: `Lapiz::Objects::ObjectStateContainer`.
 ///

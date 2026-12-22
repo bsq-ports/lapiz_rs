@@ -15,8 +15,8 @@ mod common;
 
 use lapiz_rs::{
     Location,
+    bs_cordl::Zenject::DiContainer,
     libil2cpp::{Il2CppObject, Il2CppString, RefType, unsafe_impl_reference_type},
-    zenject::DiContainer,
 };
 use tracing::{error, info};
 

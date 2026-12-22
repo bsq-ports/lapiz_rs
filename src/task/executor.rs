@@ -1,24 +1,27 @@
-//! The main-thread executor: a run queue owned by a Zenject container, which
+//! The installer runtime: a run queue owned by a Zenject container, which
 //! empties it once per frame.
+//!
+//! ```text
+//!  Zenjector::install ── UnityExecutor::install ──> MainThreadExecutor (il2cpp object,
+//!                                                   bound into the container)
+//!  every frame:   TickableManager ── ITickable.Tick ──> polls the ready tasks
+//!  container end: Dispose ──> cancels the tasks
+//! ```
+//!
+//! For a runtime that needs no container, see
+//! [`PlayerLoopExecutor`](super::PlayerLoopExecutor).
 
-use std::{
-    cell::RefCell,
-    future::Future,
-    mem,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
+use std::{future::Future, sync::Arc};
+
+use bs_cordl::Zenject::DiContainer;
+use libil2cpp::{Gc, Il2CppObject, NonNullGc, Type};
+use merge_rs_macros::merge_type;
+
+use super::{
+    JoinHandle,
+    queue::{Queue, cancelled, start},
 };
-
-use async_task::{FallibleTask, Runnable};
-use libil2cpp::{Il2CppObject, unsafe_impl_reference_type};
-
-use super::player_loop;
-use crate::{
-    Error, Result,
-    lapiz_raw as raw,
-    zenject::DiContainer,
-};
+use crate::Result;
 
 /// Runs futures on the Unity main thread, for as long as the Zenject container
 /// it was installed into lives.
@@ -29,8 +32,10 @@ use crate::{
 /// 
 /// Note that while technically this only runs if the installed container is alive, in practice the container lives as long as the game, so this executor does too.
 /// Except in a soft shutdown, where the container is disposed and the executor stops running tasks. In that case, any tasks that are still running will be cancelled.
-/// 
-/// TODO: make a global executor that runs tasks outside of Zenject containers, so that tasks can run even after the container is disposed. This would be useful for tasks that need to finish even during a soft shutdown, such as saving data or cleaning up resources.
+///
+/// For tasks that must outlive containers, such as saving data during a soft
+/// shutdown, use the [`PlayerLoopExecutor`](super::PlayerLoopExecutor), which
+/// runs outside of Zenject.
 #[derive(Debug, Clone)]
 pub struct UnityExecutor(Arc<Queue>);
 
@@ -48,16 +53,20 @@ impl UnityExecutor {
             return Ok(existing);
         }
         let executor = Self(Arc::default());
-        raw::safe::executor_install(container.into(), executor.clone().into_raw())?;
-        // TODO: Make this handled by lapiz
-        player_loop::install();
+        let object = MainThreadExecutor::new(Arc::clone(&executor.0));
+        // Ticked and disposed with the container.
+        container
+            .BindInterfacesAndSelfTo_0::<Gc<MainThreadExecutor>>()?
+            .FromInstance(object.type_cast::<Il2CppObject>().into())?
+            .AsCached()?
+            .NonLazy()?;
         Ok(executor)
     }
 
     /// This mod's executor in `container` or its closest parent that has one.
     pub fn resolve(container: &mut DiContainer) -> Result<Option<Self>> {
-        let object = raw::safe::executor_resolve(container.into())?;
-        Ok(object.map(|object| object.executor()))
+        let object = container.TryResolve_0::<Gc<MainThreadExecutor>>()?;
+        Ok(object.as_ref().map(MainThreadExecutor::executor))
     }
 
     /// Starts `future` on the main thread. It is first polled on the next frame.
@@ -68,7 +77,7 @@ impl UnityExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        JoinHandle(Some(self.start(future)))
+        JoinHandle(Some(start(&self.0, future)))
     }
 
     /// Runs `future` on the main thread and returns its output to the caller,
@@ -81,184 +90,78 @@ impl UnityExecutor {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.start(future).await.ok_or_else(cancelled)
+        start(&self.0, future).await.ok_or_else(cancelled)
     }
 }
 
-/// The il2cpp object that an [`UnityExecutor`] is bound as. Inject it to use the
-/// executor in an affinity hook:
-///
-/// ```no_run
-/// # use lapiz_rs::libil2cpp::{Il2CppObject, unsafe_impl_reference_type};
-/// # #[repr(C)]
-/// # pub struct PauseController { object: Il2CppObject }
-/// # unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for PauseController.object => PauseController);
-/// use lapiz_rs::{affinity_hook, task::MainThreadExecutor};
-///
-/// #[affinity_hook("", "PauseController", "Pause")]
-/// #[inject(MainThreadExecutor)]
-/// fn pause(this: &mut PauseController) {
-///     pause.injected().executor().spawn(async { /* ... */ });
-///     pause.original(this)
-/// }
-/// # fn main() {}
-/// ```
-#[repr(C)]
-#[derive(Debug)]
-pub struct MainThreadExecutor {
-    object: Il2CppObject,
+merge_type! {
+    /// The il2cpp object that an [`UnityExecutor`] is bound as. Inject it to use the
+    /// executor in an affinity hook:
+    ///
+    /// ```no_run
+    /// # use lapiz_rs::libil2cpp::{Il2CppObject, unsafe_impl_reference_type};
+    /// # #[repr(C)]
+    /// # pub struct PauseController { object: Il2CppObject }
+    /// # unsafe_impl_reference_type!(in lapiz_rs::libil2cpp for PauseController.object => PauseController);
+    /// use lapiz_rs::{affinity_hook, task::MainThreadExecutor};
+    ///
+    /// #[affinity_hook("", "PauseController", "Pause")]
+    /// #[inject(MainThreadExecutor)]
+    /// fn pause(this: &mut PauseController) {
+    ///     pause.injected().executor().spawn(async { /* ... */ });
+    ///     pause.original(this)
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// Zenject ticks it every frame and disposes it with the container.
+    #[merge(namespace = "LapizRs", runtime_namespace = crate::managed::namespace)]
+    pub class MainThreadExecutor : bs_cordl::System::Object, bs_cordl::Zenject::ITickable, bs_cordl::System::IDisposable {
+        /// Set by `new`, the only maker of these objects.
+        #[merge(native)]
+        queue: Option<Arc<Queue>>,
+    }
+
+    trait impl ITickable for MainThreadExecutor {
+        fn Tick(&self) {
+            self.queue().run();
+        }
+    }
+
+    trait impl IDisposable for MainThreadExecutor {
+        fn Dispose(&self) {
+            self.queue().close();
+        }
+    }
 }
 
 impl MainThreadExecutor {
     /// The executor, which can outlive this object and move between threads.
     pub fn executor(&self) -> UnityExecutor {
-        let queue = raw::safe::executor_queue(self.into()).as_ptr();
-        // SAFETY: only `UnityExecutor::into_raw` makes these objects, and they own
-        // their queue until they are collected.
-        unsafe {
-            Arc::increment_strong_count(queue);
-            UnityExecutor(Arc::from_raw(queue))
-        }
+        UnityExecutor(Arc::clone(self.queue()))
+    }
+
+    fn new(queue: Arc<Queue>) -> NonNullGc<Self> {
+        let object = Self::class().instantiate::<Self>();
+        object.queue = Some(queue);
+        object.into()
+    }
+
+    fn queue(&self) -> &Arc<Queue> {
+        self.queue.as_ref().expect("MainThreadExecutor::new sets the queue")
     }
 }
 
-/// A task started by [`UnityExecutor::spawn`]. Await it, from any runtime, for its
-/// output. Fails if the executor's container is disposed first.
-///
-/// Dropping the handle detaches the task, which keeps running. Use
-/// [`cancel`](Self::cancel) to stop it.
-#[derive(Debug)]
-pub struct JoinHandle<T>(Option<FallibleTask<T>>);
-
-impl<T> JoinHandle<T> {
-    /// Stops the task. The main thread drops its future on the next frame.
-    pub fn cancel(mut self) {
-        drop(self.0.take());
-    }
-
-    /// Whether the task has finished or was cancelled.
-    pub fn is_finished(&self) -> bool {
-        self.0.as_ref().is_none_or(FallibleTask::is_finished)
-    }
+/// `Zenject.ITickable`, for the `trait impl` above: bs_cordl has no traits.
+#[allow(non_snake_case)]
+pub trait ITickable {
+    fn Tick(&self);
 }
 
-impl<T> Future for JoinHandle<T> {
-    type Output = Result<T>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // Only `cancel` and `drop` empty the handle, and both consume it.
-        let task = self.0.as_mut().expect("JoinHandle polled after it was consumed");
-        Pin::new(task).poll(cx).map(|output| output.ok_or_else(cancelled))
-    }
-}
-
-impl<T> Drop for JoinHandle<T> {
-    fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
-            task.detach();
-        }
-    }
-}
-
-// The class name differs in each mod, so ask the shim for the class.
-unsafe_impl_reference_type!(in ::libil2cpp for MainThreadExecutor.object => LapizRs.MainThreadExecutor {
-    raw::safe::executor_class().unwrap_or_else(|e| panic!("LapizRs.MainThreadExecutor: {e}"))
-});
-
-impl UnityExecutor {
-    fn start<F>(&self, future: F) -> FallibleTask<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        let queue = Arc::clone(&self.0);
-        let (runnable, task) = async_task::spawn(future, move |runnable| queue.push(runnable));
-        runnable.schedule();
-        task.fallible()
-    }
-
-    /// Hands this executor to the shim, which ticks, closes and drops it.
-    fn into_raw(self) -> raw::LapizExecutor {
-        // SAFETY, for all three: the shim passes the pointer from
-        // `Arc::into_raw`, and calls `drop_queue` once, last.
-        unsafe extern "C" fn tick(queue: *const Queue) {
-            player_loop::check();
-            unsafe { &*queue }.run();
-        }
-        unsafe extern "C" fn close(queue: *const Queue) {
-            unsafe { &*queue }.close();
-        }
-        unsafe extern "C" fn drop_queue(queue: *const Queue) {
-            drop(unsafe { Arc::from_raw(queue) });
-        }
-        raw::LapizExecutor {
-            tick: Some(tick),
-            close: Some(close),
-            user_data: Arc::into_raw(self.0),
-            drop: Some(drop_queue),
-        }
-    }
-}
-
-thread_local! {
-    /// While [`run_woken`] wakes tasks, the ones it woke. `Queue::push` runs
-    /// inside `Waker::wake`, which cannot pass this as an argument.
-    static WOKEN: RefCell<Option<Vec<Runnable>>> = const { RefCell::new(None) };
-}
-
-/// Calls `wake`, then polls the executor tasks that it woke, instead of leaving
-/// them for the next frame. Only call this on the main thread.
-pub(super) fn run_woken(wake: impl FnOnce()) {
-    WOKEN.set(Some(Vec::new()));
-    wake();
-    for runnable in WOKEN.take().into_iter().flatten() {
-        runnable.run();
-    }
-}
-
-/// Tasks to poll on the next frame, or `None` once closed.
-#[derive(Debug)]
-pub struct Queue(Mutex<Option<Vec<Runnable>>>);
-
-impl Queue {
-    fn push(&self, runnable: Runnable) {
-        let rejected = match &mut *self.0.lock().unwrap() {
-            Some(ready) => {
-                WOKEN.with_borrow_mut(|woken| woken.as_mut().unwrap_or(ready).push(runnable));
-                None
-            }
-            None => Some(runnable),
-        };
-        // Dropping a runnable cancels its task, which can wake other tasks and
-        // so lock the queue again.
-        drop(rejected);
-    }
-
-    /// Polls every task that was ready when the frame began. Tasks woken
-    /// meanwhile wait for the next frame, so a task that wakes itself cannot
-    /// stall the game.
-    fn run(&self) {
-        let ready = self.0.lock().unwrap().as_mut().map(mem::take);
-        for runnable in ready.into_iter().flatten() {
-            runnable.run();
-        }
-    }
-
-    /// Cancels the ready tasks. The others are cancelled when they next wake.
-    fn close(&self) {
-        let ready = self.0.lock().unwrap().take();
-        drop(ready);
-    }
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self(Mutex::new(Some(Vec::new())))
-    }
-}
-
-fn cancelled() -> Error {
-    Error::new("the main-thread executor's container was disposed")
+/// `System.IDisposable`, for the `trait impl` above.
+#[allow(non_snake_case)]
+pub trait IDisposable {
+    fn Dispose(&self);
 }
 
 #[cfg(test)]

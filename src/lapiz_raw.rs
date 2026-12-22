@@ -32,14 +32,14 @@ pub(crate) mod safe {
 
     use super::{
         AutoRegister, Il2CppArray, Il2CppClass, Il2CppObject, Il2CppReflectionType,
-        LapizAffinityHook, LapizDiContainer,
-        LapizFromBinder, LapizGameObjectCreationParameters, LapizHookHandle,
+        LapizAffinityHook, DiContainer,
+        FromBinder, GameObjectCreationParameters, LapizHookHandle,
         LapizInjectedSlot, LapizInstallCallback, LapizInstantiatedCallback, LapizLocation,
         LapizMutateCallback,
-        LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder,
+        NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder,
         LapizObjectStateContainer, LapizRedecorateCallback, LapizRedecoratorRegistration,
         LapizSaberModelController, LapizSaberModelFactory, LapizSaberModelRegistrationWrapper,
-        LapizScopeConcreteIdArgConditionCopyNonLazyBinder, LapizStr,
+        ScopeConcreteIdArgConditionCopyNonLazyBinder, LapizStr,
         LapizTransform, LapizZenjector,
         lapiz_affinity_hook_install, lapiz_from_new_component_as_view_controller,
         lapiz_from_new_component_on_new_game_object,
@@ -53,13 +53,6 @@ pub(crate) mod safe {
         lapiz_zenjector_install, lapiz_zenjector_install_installer,
         lapiz_zenjector_install_installer_with, lapiz_zenjector_install_with,
         lapiz_zenjector_mutate,
-    };
-    #[cfg(feature = "async")]
-    use super::{
-        LapizEnumerator, LapizExecutor, LapizIEnumerator, LapizMainThreadExecutor, LapizTask,
-        LapizTaskContinuation, LapizTaskQueue, lapiz_enumerator_new, lapiz_executor_class,
-        lapiz_executor_install, lapiz_executor_queue, lapiz_executor_resolve,
-        lapiz_player_loop_install, lapiz_task_on_completed,
     };
     use libil2cpp::{Gc, NonNullGc};
 
@@ -78,11 +71,6 @@ pub(crate) mod safe {
 
     fn str_ptr(value: &str) -> (*const c_char, usize) {
         (value.as_ptr().cast(), value.len())
-    }
-
-    fn has_error() -> bool {
-        // SAFETY: returns NULL or a thread-local C string owned by the shim.
-        !unsafe { lapiz_last_error() }.is_null()
     }
 
     /// Copies the shim's error for the last call on this thread.
@@ -227,9 +215,9 @@ pub(crate) mod safe {
     /// Binds a view controller created on a new GameObject. The binder keeps
     /// the returned binding chain alive.
     pub fn from_new_component_as_view_controller<'a>(
-        binder: &'a mut LapizFromBinder,
+        binder: &'a mut FromBinder,
         callback: LapizInstantiatedCallback,
-    ) -> Result<&'a mut LapizScopeConcreteIdArgConditionCopyNonLazyBinder> {
+    ) -> Result<&'a mut ScopeConcreteIdArgConditionCopyNonLazyBinder> {
         // SAFETY: the shim returns a live binding owned by `binder`.
         check_ptr(unsafe {
             lapiz_from_new_component_as_view_controller(ptr::from_mut(binder), callback)
@@ -240,9 +228,9 @@ pub(crate) mod safe {
     /// Binds a component created on a new GameObject. The binder keeps the
     /// returned binding chain alive.
     pub fn from_new_component_on_new_game_object<'a>(
-        binder: &'a mut LapizFromBinder,
-        game_object_info: Option<&mut LapizGameObjectCreationParameters>,
-    ) -> Result<&'a mut LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder> {
+        binder: &'a mut FromBinder,
+        game_object_info: Option<&mut GameObjectCreationParameters>,
+    ) -> Result<&'a mut NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder> {
         let info = game_object_info.map_or(ptr::null_mut(), ptr::from_mut);
         // SAFETY: the shim returns a live binding owned by `binder`; `info`
         // may be null by contract.
@@ -303,7 +291,7 @@ pub(crate) mod safe {
     /// Binds a redecorator registration into a container.
     pub fn redecorator_registration_bind(
         registration: NonNullGc<LapizRedecoratorRegistration>,
-        container: NonNullGc<LapizDiContainer>,
+        container: NonNullGc<DiContainer>,
     ) -> Result<()> {
         // SAFETY: both handles are non-null.
         check(unsafe {
@@ -355,7 +343,7 @@ pub(crate) mod safe {
     /// Binds a saber registration into a container.
     pub fn saber_model_registration_bind(
         registration: NonNullGc<LapizSaberModelRegistrationWrapper>,
-        container: NonNullGc<LapizDiContainer>,
+        container: NonNullGc<DiContainer>,
     ) -> Result<()> {
         // SAFETY: both handles are non-null.
         check(unsafe {
@@ -366,7 +354,7 @@ pub(crate) mod safe {
     /// Installs an affinity hook and returns its handle.
     pub fn affinity_hook_install(
         hook: &LapizAffinityHook,
-        container: NonNullGc<LapizDiContainer>,
+        container: NonNullGc<DiContainer>,
     ) -> Result<NonNullGc<LapizHookHandle>> {
         // SAFETY: the descriptor and container are borrowed for the call, which
         // copies everything it needs.
@@ -398,74 +386,5 @@ pub(crate) mod safe {
     ) -> Gc<Il2CppObject> {
         // SAFETY: `slot` is non-null and remains alive for the process.
         Gc::new(unsafe { lapiz_injected_slot_get(slot.as_ptr()) })
-    }
-
-    /// Binds a Rust executor into a container as a MainThreadExecutor.
-    #[cfg(feature = "async")]
-    pub fn executor_install(
-        container: NonNullGc<LapizDiContainer>,
-        executor: LapizExecutor,
-    ) -> Result<()> {
-        // SAFETY: `container` is non-null and the shim owns `executor`.
-        check(unsafe { lapiz_executor_install(raw_ptr(container), executor) })
-    }
-
-    /// Makes Unity call these after each physics step and each rendered frame.
-    /// Only call this on the Unity main thread.
-    #[cfg(feature = "async")]
-    pub fn player_loop_install(
-        fixed_update: extern "C" fn(),
-        end_of_frame: extern "C" fn(),
-    ) -> Result<()> {
-        // SAFETY: the shim keeps the functions, which are never unloaded.
-        check(unsafe { lapiz_player_loop_install(Some(fixed_update), Some(end_of_frame)) })
-    }
-
-    /// This mod's executor in `container` or its closest parent, if any.
-    #[cfg(feature = "async")]
-    pub fn executor_resolve(
-        container: NonNullGc<LapizDiContainer>,
-    ) -> Result<Option<NonNullGc<LapizMainThreadExecutor>>> {
-        // SAFETY: `container` is non-null.
-        let ptr = unsafe { lapiz_executor_resolve(raw_ptr(container)) };
-        match NonNullGc::new(ptr) {
-            Some(executor) => Ok(Some(executor)),
-            // The shim clears its error at the start of every call, so a null
-            // result with no error means "not installed", not a failure.
-            None if !has_error() => Ok(None),
-            None => Err(Error::last()),
-        }
-    }
-
-    /// The class of this mod's MainThreadExecutor.
-    #[cfg(feature = "async")]
-    pub fn executor_class() -> Result<&'static Il2CppClass> {
-        // SAFETY: returns null or a process-wide class that is never freed.
-        unsafe { lapiz_executor_class().as_ref() }.ok_or_else(Error::last)
-    }
-
-    /// The queue that `executor` was installed with, which it still owns.
-    #[cfg(feature = "async")]
-    pub fn executor_queue(executor: NonNullGc<LapizMainThreadExecutor>) -> NonNull<LapizTaskQueue> {
-        // SAFETY: `executor` is non-null and still alive.
-        NonNull::new(unsafe { lapiz_executor_queue(raw_ptr(executor)) }.cast_mut())
-            .expect("lapiz_executor_queue returned null")
-    }
-
-    /// Invokes `continuation` when `task` completes.
-    #[cfg(feature = "async")]
-    pub fn task_on_completed(
-        task: NonNullGc<LapizTask>,
-        continuation: LapizTaskContinuation,
-    ) -> Result<()> {
-        // SAFETY: `task` is non-null and the shim owns `continuation`.
-        check(unsafe { lapiz_task_on_completed(raw_ptr(task), continuation) })
-    }
-
-    /// A new C# coroutine that runs `enumerator`.
-    #[cfg(feature = "async")]
-    pub fn enumerator_new(enumerator: LapizEnumerator) -> Result<NonNullGc<LapizIEnumerator>> {
-        // SAFETY: the shim owns `enumerator`.
-        check_ptr(unsafe { lapiz_enumerator_new(enumerator) })
     }
 }

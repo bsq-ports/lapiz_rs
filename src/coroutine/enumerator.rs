@@ -5,18 +5,18 @@
 //! `MoveNext` is one poll, and what the future waits for is what it yields:
 //!
 //! ```text
-//!  Unity                     C++ shim            Rust
-//!  ─────                     ────────            ────
+//!  Unity                     FutureEnumerator     Rust
+//!  ─────                     ────────────────     ────
 //!  StartCoroutine
-//!   └ MoveNext ────────────► run_future ───────► State::move_next
-//!                                                 └ poll ─► .await
-//!                                                            └ yield_return(x)
-//!  waits for x ◄──────────── co_yield x ◄──────── Pending
+//!   └ MoveNext ────────────► MoveNext ──────────► State::move_next
+//!                                                  └ poll ─► .await
+//!                                                             └ yield_return(x)
+//!  waits for x ◄──────────── Current = x ◄──────── Pending
 //!   ⋮
-//!   └ MoveNext ────────────► run_future ───────► State::move_next
-//!                                                 ├ Signal::finish
-//!                                                 └ poll ─► continues
-//!  coroutine is over ◄────── returns ◄─────────── Ready
+//!   └ MoveNext ────────────► MoveNext ──────────► State::move_next
+//!                                                  ├ Signal::finish
+//!                                                  └ poll ─► continues
+//!  coroutine is over ◄────── false ◄────────────── Ready
 //! ```
 //!
 //! A future that waits for something else, such as I/O, yields null, which means
@@ -33,18 +33,18 @@
 //!
 //! # Ownership
 //!
-//! The GC cannot see Rust's or C++'s memory, so each side keeps what it needs:
+//! The GC cannot see Rust's memory, so each side keeps what it needs:
 //!
 //! ```text
-//!  MonoBehaviour ─► Coroutine ─► IEnumerator ─► C++ coroutine frame
-//!                                                      │ Box
-//!                                                      ▼
+//!  MonoBehaviour ─► Coroutine ─► FutureEnumerator
+//!                                      │ state: Box
+//!                                      ▼
 //!    yielded object ◄── SafePtr (GC root) ── State ── future
 //! ```
 //!
 //! When Unity stops the coroutine, nothing calls `MoveNext` again. The GC later
-//! collects the `IEnumerator`, on any thread, which destroys the frame and drops
-//! the future.
+//! collects the `IEnumerator`, on any thread, and its finalizer drops the
+//! future.
 
 use std::{
     cell::RefCell,
@@ -62,13 +62,13 @@ use bs_cordl::{
     System::{Collections::IEnumerator, Exception},
     UnityEngine::{Coroutine, MonoBehaviour},
 };
-use libil2cpp::{Gc, Il2CppObject, NonNullGc, SafePtr};
+use libil2cpp::{Gc, Il2CppObject, NonNullGc, SafePtr, Type};
+use merge_rs_macros::merge_type;
 
 use super::ext::Itself;
 use crate::{
     Error, Result,
     exception::{self, IntoException},
-    lapiz_raw as raw,
     signal::Signal,
 };
 
@@ -144,7 +144,7 @@ impl StartCoroutine for MonoBehaviour {
     where
         F: IntoIEnumerator<Via>,
     {
-        let coroutine = future.into_ienumerator()?;
+        let coroutine = future.into_ienumerator();
         self.StartCoroutine_IEnumerator2(coroutine.into()).map_err(Error::from)
     }
 
@@ -195,7 +195,7 @@ pub trait IntoIEnumerator<Via>: Future {
     /// C# does not say when it stops a coroutine early. The future is then
     /// dropped when the GC collects the `IEnumerator`, on any thread, which is
     /// why it must be `Send`.
-    fn into_ienumerator(self) -> Result<NonNullGc<IEnumerator>>;
+    fn into_ienumerator(self) -> NonNullGc<IEnumerator>;
 }
 
 /// What a future may return to become a C# coroutine: see [`IntoIEnumerator`].
@@ -234,31 +234,13 @@ where
     F: Future + Send + 'static,
     F::Output: CoroutineOutput<Via>,
 {
-    fn into_ienumerator(self) -> Result<NonNullGc<IEnumerator>> {
-        // SAFETY, for both: the shim passes the pointer from `Box::into_raw`,
-        // never from two calls at once, and calls `drop_state` once, last.
-        unsafe extern "C" fn move_next(state: *mut State, current: *mut *mut Il2CppObject) -> bool {
-            match unsafe { &mut *state }.move_next() {
-                Some(object) => {
-                    unsafe { *current = object.get_pointer().cast_mut() };
-                    true
-                }
-                None => false,
-            }
-        }
-        unsafe extern "C" fn drop_state(state: *mut State) {
-            drop(unsafe { Box::from_raw(state) });
-        }
+    fn into_ienumerator(self) -> NonNullGc<IEnumerator> {
         let state = State::new(async move {
             if let Err(e) = self.await.into_result() {
                 exception::log(e);
             }
         });
-        raw::safe::enumerator_new(raw::LapizEnumerator {
-            move_next: Some(move_next),
-            user_data: Box::into_raw(Box::new(state)),
-            drop: Some(drop_state),
-        })
+        FutureEnumerator::new(state)
     }
 }
 
@@ -327,7 +309,7 @@ impl State {
 
     /// What Unity should wait for next, where null is the next frame. `None` at
     /// the end.
-    fn move_next(&mut self) -> Option<Gc<Il2CppObject>> {
+    pub(crate) fn move_next(&mut self) -> Option<Gc<Il2CppObject>> {
         // Unity only gets here once the yielded instruction has finished.
         if let Some(yielded) = self.yielded.take() {
             yielded.signal.finish();
@@ -346,9 +328,14 @@ impl State {
                 _ => None,
             };
         }
-        // `yielded` keeps the instruction alive until the next call.
+        Some(self.current())
+    }
+
+    /// What the last [`move_next`](Self::move_next) yielded. `yielded` keeps
+    /// it alive until the next call.
+    fn current(&self) -> Gc<Il2CppObject> {
         let instruction = self.yielded.as_ref().and_then(|yielded| yielded.instruction.as_ref());
-        Some(instruction.map_or_else(Gc::null, SafePtr::as_gc))
+        instruction.map_or_else(Gc::null, SafePtr::as_gc)
     }
 }
 
@@ -437,6 +424,54 @@ impl Wake for Woken {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.0.store(true, Ordering::Release);
+    }
+}
+
+// ---- the il2cpp object --------------------------------------------------------
+
+merge_type! {
+    /// Runs a Rust future as a Unity coroutine: each `MoveNext` polls it once.
+    #[merge(namespace = "LapizRs", runtime_namespace = crate::managed::namespace)]
+    pub class FutureEnumerator : bs_cordl::System::Object, bs_cordl::System::Collections::IEnumerator {
+        /// Set by `new`, the only maker of these objects.
+        #[merge(native)]
+        state: Option<Box<State>>,
+    }
+
+    trait impl iface::IEnumerator for FutureEnumerator {
+        fn MoveNext(&mut self) -> bool {
+            self.state.as_mut().is_some_and(|state| state.move_next().is_some())
+        }
+
+        fn get_Current(&self) -> Gc<Il2CppObject> {
+            self.state.as_ref().map_or_else(Gc::null, |state| state.current())
+        }
+
+        fn Reset(&mut self) {}
+    }
+
+}
+
+impl FutureEnumerator {
+    /// A new `IEnumerator` that runs `state`.
+    fn new(state: State) -> NonNullGc<IEnumerator> {
+        let object = Self::class().instantiate::<Self>();
+        object.state = Some(Box::new(state));
+        NonNullGc::from_mut(object).type_cast()
+    }
+}
+
+/// `System.Collections.IEnumerator`, for the `trait impl` above: bs_cordl has no
+/// traits. merge-rs matches it to the interface by its name, so this must be
+/// `IEnumerator` too; the module keeps it apart from bs_cordl's struct.
+mod iface {
+    use libil2cpp::{Gc, Il2CppObject};
+
+    #[allow(non_snake_case)]
+    pub trait IEnumerator {
+        fn MoveNext(&mut self) -> bool;
+        fn get_Current(&self) -> Gc<Il2CppObject>;
+        fn Reset(&mut self);
     }
 }
 

@@ -8,9 +8,9 @@ Lapiz's API is C++: its exported functions take `std::function`, `std::string` a
 
 1. **`cshim/`**: a C header (`lapiz_c.h`) and a C++ file (`lapiz_c.cpp`) that implements it against Lapiz's own headers. The shim wraps callbacks in `std::function` and catches C++ exceptions, so none cross into Rust.
 2. **`lapiz_rs::lapiz_raw`**: bindgen output for `lapiz_c.h`.
-3. **The crate root**: typed wrappers (`Zenjector`, `Location`, `SaberModelRegistration`, `RedecoratorRegistration`, `ObjectStateContainer`, `extensions`, `affinity`) built on quest-hook-rs's [`libil2cpp`](https://github.com/QuestPackageManager/quest-hook-rs), which the crate re-exports as `lapiz_rs::libil2cpp`. Where Lapiz's C++ API takes a template parameter, the Rust API takes a `libil2cpp::Type`, and Lapiz's compile-time constraints (such as "is a `Zenject.IInstaller`") become runtime checks that return `Err`. The Zenject types Lapiz passes around (`zenject::DiContainer` and friends) are libil2cpp reference types, so you can call their C# methods through libil2cpp.
+3. **The crate root**: typed wrappers (`Zenjector`, `Location`, `SaberModelRegistration`, `RedecoratorRegistration`, `ObjectStateContainer`, `extensions`, `affinity`) built on quest-hook-rs's [`libil2cpp`](https://github.com/QuestPackageManager/quest-hook-rs), which the crate re-exports as `lapiz_rs::libil2cpp`. Where Lapiz's C++ API takes a template parameter, the Rust API takes a `libil2cpp::Type`, and Lapiz's compile-time constraints (such as "is a `Zenject.IInstaller`") become runtime checks that return `Err`. The Zenject types Lapiz passes around are bs_cordl's (`bs_cordl::Zenject::DiContainer` and friends), re-exported as `lapiz_rs::bs_cordl`, so you can call their C# methods directly.
 
-`build.rs` runs `qpm2 restore` (through `quest_build_helper`), generates the bindings, and, when building for Android, compiles the shim with the flags from qpm's `toolchain.json` and links `liblapiz.so`, `libbeatsaber-hook.so`, `libcustom-types.so`, `libpaper2_scotland2.so` and `libflamingo.so`. On other targets it only generates bindings, so `cargo check`, `cargo doc` and the unit tests work on a desktop.
+`build.rs` runs `qpm2 restore` (through `quest_build_helper`), generates the bindings, and, when building for Android, compiles the shim with the flags from qpm's `toolchain.json` and links `liblapiz.so`, `libbeatsaber-hook.so`, `libcustom-types.so` (for Lapiz's headers), `libpaper2_scotland2.so` and `libflamingo.so`. On other targets it only generates bindings, so `cargo check`, `cargo doc` and the unit tests work on a desktop.
 
 ## Requirements
 
@@ -44,7 +44,7 @@ extern "C" fn late_load() {
     let zenjector = Zenjector::get("my-mod", "0.1.0", 0).unwrap();
     zenjector
         .install(Location::MENU, |container| {
-            // `container` is a `&mut zenject::DiContainer`.
+            // `container` is a `&mut bs_cordl::Zenject::DiContainer`.
         })
         .unwrap();
 
@@ -70,7 +70,29 @@ zenjector.install(Location::PLAYER, |container| {
 
 ## Async
 
-`task::UnityExecutor` runs futures on the Unity main thread. Bind it into a Zenject container, which polls it every frame. When the container is disposed, the executor's unfinished tasks are cancelled.
+Two runtimes run futures on the Unity main thread:
+
+| | `task::UnityExecutor` | `task::PlayerLoopExecutor` |
+| --- | --- | --- |
+| Driven by | a Zenject container, through `ITickable` | steps it adds to Unity's player loop, like C#'s UniTask |
+| Set up with | `UnityExecutor::install(container)` | `PlayerLoopExecutor::install()`, in your mod's `load` |
+| Reached through | the container, or injected into an affinity hook | `PlayerLoopExecutor::get()`, from any thread |
+| Tasks end | when the container is disposed (cancelled) | never: they run for as long as the game |
+
+Installing the `PlayerLoopExecutor` also sets up `task::wait_for_end_of_frame` and `task::wait_for_fixed_update`, which tasks of both executors can await.
+
+Both, and coroutines from Rust, use il2cpp types that lapiz_rs declares with [merge-rs](https://github.com/QuestPackageManager/merge-rs). The [Merge](https://github.com/Fernthedev/Merge) qmod creates them when the game starts, so your mod must depend on `merge` and ship a manifest. lapiz_rs's build script writes it once you name your mod's `.so`:
+
+```toml
+# .cargo/config.toml
+[env]
+LAPIZ_RS_CODE_FILE = "libmymod.so"
+LAPIZ_RS_MANIFEST_DIR = { value = "build/qmod", relative = true } # optional: where to put a copy
+```
+
+Ship `mymod.lapiz_rs.json` next to `libmymod.so` with your qmod's `fileCopies`. Each mod gets its own copy of the types, in the namespace `LapizRs.mymod`, because two mods cannot declare the same type. Without `LAPIZ_RS_CODE_FILE` the namespace is plain `LapizRs`, which only one mod can use. A build script of your own also gets the manifest's path as `DEP_LAPIZ_MERGE_MANIFEST`.
+
+`UnityExecutor` is bound into a Zenject container, which polls it every frame:
 
 ```rust
 use std::time::Duration;
@@ -87,7 +109,7 @@ zenjector.install(Location::APP, |container| {
 })?;
 ```
 
-There is no global executor. Clone the handle, call `UnityExecutor::resolve(container)` from this container or a child of it, or inject it into an affinity hook:
+Clone the handle, call `UnityExecutor::resolve(container)` from this container or a child of it, or inject it into an affinity hook:
 
 ```rust
 #[affinity_hook("", "PauseController", "Pause")]
@@ -129,7 +151,7 @@ behaviour.start_coroutine(async move {
 })?;
 ```
 
-- **It belongs to the game object.** Unity stops it when the object is deactivated or destroyed, or by `StopCoroutine`. For work that should outlive an object, use a `UnityExecutor`.
+- **It belongs to the game object.** Unity stops it when the object is deactivated or destroyed, or by `StopCoroutine`. For work that should outlive an object, use an executor.
 - **The waits in `coroutine` only work in a coroutine**, one at a time. Anywhere else they give an `Err`.
 - **It returns nothing.** An `Err` must be a C# exception or a `lapiz_rs::Error`, and Unity logs the original exception. For other errors, use `map_err(|e| Error::new(e.to_string()))`. For a value, use `run_coroutine`.
 - **The type is checked at compile time**: `as_coroutine` exists only on types that convert to `YieldInstruction` or `IEnumerator`.
@@ -153,6 +175,7 @@ main.spawn(async move {
 For the end of a frame or a physics step, a task needs no coroutine and no object. It continues at that moment, and several such waits can run at once:
 
 ```rust
+let main = PlayerLoopExecutor::get().expect("installed in `load`");
 main.spawn(async move {
     task::wait_for_end_of_frame().await?;
     let pixels = read_screen();
@@ -161,7 +184,7 @@ main.spawn(async move {
 });
 ```
 
-These add two steps to Unity's player loop, as C#'s UniTask does. If another mod replaces the player loop, the executor adds them again within about a second.
+These need `PlayerLoopExecutor::install()`, called in your mod's `load`, which adds three steps to Unity's player loop (after physics, after `Update` and after rendering), as C#'s UniTask does. If another mod replaces the player loop, call `install` again.
 
 ### Rust futures in C#
 
@@ -170,7 +193,7 @@ Futures also become C# objects that you can return from a hook or pass to the ga
 ```rust
 use lapiz_rs::{coroutine::IntoIEnumerator, task::IntoIl2CppTask};
 
-let coroutine = fade_out().into_ienumerator()?;  // IEnumerator
+let coroutine = fade_out().into_ienumerator();  // IEnumerator
 
 // Task<bool>. An `Err` faults it, with a C# exception or a `lapiz_rs::Error`.
 let task = main.spawn(async { check_level().await }).into_il2cpp_task()?;
@@ -196,7 +219,7 @@ zenjector.install(Location::APP, move |container| {
 
 - **Prefer Rust over IL2CPP.** Calls into C# have overhead, so use your runtime's timers and I/O instead of `task::sleep` and C#'s. From a main-thread task, wait with `tokio.spawn(async { tokio::time::sleep(duration).await }).await?`. The `async` block matters: `tokio::time::sleep` panics when called outside a Tokio runtime.
 - **Attach threads that call IL2CPP**, including those that await a `CSharpTask`. `tokio_builder` does this, as does `.il2cpp_threads()` (from `TokioBuilderExt`) on your own Tokio builder; on another runtime, call `libil2cpp::thread::attach` when each thread starts.
-- **Use Unity APIs on the main thread only**, through `UnityExecutor::run` or `UnityExecutor::spawn`.
+- **Use Unity APIs on the main thread only**, through either executor's `run` or `spawn`.
 - **Hold C# objects across an `.await` in a `SafePtr<T>`.** A `Gc<T>` can be null and does not keep its object alive. Where null is possible, check with `NonNullGc::new`: dereferencing null panics, which aborts the game.
 
 ## Examples
@@ -208,7 +231,7 @@ Each file in `examples/` is a complete mod that uses scotland2_rs for `setup` an
 | [`zenjector`](examples/zenjector.rs) | Install callbacks at a `Location` and next to a game installer, `expose` and `mutate` on the gameplay HUD, and calling C# methods on the container through libil2cpp |
 | [`affinity`](examples/affinity.rs) | Two hooks on `PauseController.Pause` that exist only during a level: one with `#[inject(T)]`, one targeted by path and marked `final` |
 | [`redecorate`](examples/redecorate.rs) | Lapiz's `BasicNoteRegistration` in Rust: shrink every normal note's prefab, passing a `Vector3` to C# |
-| [`async_tasks`](examples/async_tasks.rs) | `async fn`s that switch between the main thread and Tokio at each `.await`, and awaiting one of the game's own `Task<bool>`s from a hook that injects the executor. Also waits for the end of a frame, with and without a coroutine. Needs `--features tokio` |
+| [`async_tasks`](examples/async_tasks.rs) | Both executors: `async fn`s that switch between the main thread and Tokio at each `.await`, and awaiting one of the game's own `Task<bool>`s from a hook that injects the executor. Also waits for the end of a frame, with and without a coroutine. Needs `--features tokio` |
 | [`coroutines`](examples/coroutines.rs) | Unity coroutines as `async fn`s, started on one of the game's views: waiting for the end of a frame, a physics step, game time, an `AsyncOperation` and another coroutine. One waits for file I/O on Tokio. Also turns futures into an `IEnumerator` and a `Task`. Needs `--features tokio` |
 
 ```sh
@@ -216,7 +239,7 @@ cargo ndk -t arm64-v8a build --release --examples --features tokio
 # target/aarch64-linux-android/release/examples/lib<name>.so
 ```
 
-The examples only build for Android.
+The examples only build for Android. `async_tasks` and `coroutines` also need the Merge qmod and their manifest next to the `.so`: lapiz_rs's build script writes `<name>.lapiz_rs.json` into `$OUT_DIR/merge/examples`. The examples share one build of lapiz_rs, and so one namespace: load one at a time.
 
 ### Affinity hooks
 

@@ -3,10 +3,10 @@
 use crate::{
     Result, callback,
     lapiz_raw as raw,
-    zenject::{
-        FromBinder, GameObjectCreationParameters, InjectContext, NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder,
-        ScopeConcreteIdArgConditionCopyNonLazyBinder,
-    },
+};
+use bs_cordl::Zenject::{
+    FromBinder, GameObjectCreationParameters, InjectContext, NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder,
+    ScopeConcreteIdArgConditionCopyNonLazyBinder,
 };
 
 /// Binds a view controller on a new inactive `GameObject` with a `Canvas`, and
