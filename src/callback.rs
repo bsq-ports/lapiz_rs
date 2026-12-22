@@ -10,6 +10,7 @@
 
 use std::ptr;
 
+
 use libil2cpp::{Gc, Il2CppObject, RefType};
 
 use crate::{
@@ -17,8 +18,8 @@ use crate::{
         LapizInstallCallback, LapizInstantiatedCallback, LapizMutateCallback, LapizRedecorateCallback,
         LapizSaberModelController, LapizSaberModelFactory,
     },
-    zenject::{DiContainer, InjectContext, SceneDecoratorContext},
 };
+use bs_cordl::Zenject::{DiContainer, InjectContext, SceneDecoratorContext};
 
 pub struct InstallFn(Box<dyn Fn(&mut DiContainer) + Send + Sync>);
 pub struct MutateFn(Box<dyn Fn(&mut SceneDecoratorContext, *mut Il2CppObject) + Send + Sync>);

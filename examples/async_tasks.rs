@@ -6,8 +6,9 @@
 //!   Unity call.
 //! * [`log_level`] is the simple case: a hook spawns a task on the main thread,
 //!   which awaits one of the game's own `Task<bool>`s.
-//! * [`log_render_time`] waits for the end of a frame, first by itself and then
-//!   through a Unity coroutine. See the `coroutines` example for a coroutine that
+//! * [`log_render_time`] runs on the [`PlayerLoopExecutor`], the runtime that
+//!   needs no Zenject container, and waits for the end of a frame, first by
+//!   itself and then through a Unity coroutine. See the `coroutines` example for a coroutine that
 //!   awaits Tokio.
 //!
 //! Each `async fn` reads top to bottom, and changes context where it awaits
@@ -35,7 +36,7 @@ use lapiz_rs::{
     },
     coroutine::{self, StartCoroutine},
     libil2cpp::{NonNullGc, SafePtr},
-    task::{self, UnityExecutor, MainThreadExecutor, TaskExt},
+    task::{self, MainThreadExecutor, PlayerLoopExecutor, TaskExt, UnityExecutor},
 };
 use tokio::{runtime::Handle, time};
 use tracing::{error, info, warn};
@@ -44,6 +45,15 @@ common::example_mod!("lapiz-example-async-tasks", "0.1.0");
 
 /// Any error, from Rust, Tokio or C#. `Send`, so that tasks can return it.
 type Result<T = (), E = Box<dyn std::error::Error + Send + Sync>> = std::result::Result<T, E>;
+
+/// scotland2's `load`, on the main thread: adds the player-loop runtime's steps,
+/// which also sets up `task::wait_for_*`.
+#[unsafe(no_mangle)]
+extern "C" fn load() {
+    if let Err(e) = PlayerLoopExecutor::install() {
+        error!("adding the player loop steps failed: {e}");
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn late_load() {
@@ -63,7 +73,6 @@ fn install() -> Result {
             Ok(main) => main,
             Err(e) => return error!("binding the executor failed: {e}"),
         };
-
         main.spawn(log_errors(measure_data_folder(tokio.handle().clone())));
         tokio.spawn(log_errors(watch_frame_rate(main)));
     })?;
@@ -144,7 +153,11 @@ fn show_level(this: &mut StandardLevelDetailViewController) {
     let view = SafePtr::new(this);
     let main = show_level.injected().executor();
     main.spawn(log_errors(log_level(view.clone())));
-    main.spawn(log_errors(log_render_time(view)));
+    // The player-loop runtime needs no injection: any code can get it.
+    let Some(executor) = PlayerLoopExecutor::get() else {
+        return warn!("the player loop executor is not installed");
+    };
+    executor.spawn(log_errors(log_render_time(view)));
 }
 
 /// Logs whether the shown level's data is on the headset.

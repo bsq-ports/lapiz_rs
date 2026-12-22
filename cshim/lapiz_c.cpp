@@ -8,27 +8,12 @@
 #include <exception>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
-#include "custom-types/coroutine.hpp"
-#include "custom-types/delegate.hpp"
-#include "custom-types/macros.hpp"
-#include "custom-types/register.hpp"
-#include "System/Action.hpp"
-#include "System/Collections/IEnumerator.hpp"
-#include "System/IDisposable.hpp"
 #include "System/Object.hpp"
-#include "System/Runtime/CompilerServices/TaskAwaiter.hpp"
-#include "System/Threading/Tasks/Task.hpp"
-#include "UnityEngine/LowLevel/PlayerLoop.hpp"
-#include "UnityEngine/LowLevel/PlayerLoopSystem.hpp"
-#include "UnityEngine/PlayerLoop/FixedUpdate.hpp"
-#include "UnityEngine/PlayerLoop/PostLateUpdate.hpp"
-#include "Zenject/ITickable.hpp"
 
 #include "lapiz/affinity/affinity.hpp"
 #include "lapiz/AttributeRegistration.hpp"
@@ -150,13 +135,6 @@ ZenjectorCallback install_fn(LapizInstallCallback cb) {
     };
 }
 
-// Creates the il2cpp classes behind MainThreadExecutor and MakeDelegate, which
-// are null until then.
-void register_custom_types() {
-    static std::once_flag once;
-    std::call_once(once, [] { custom_types::Register::AutoRegister(); });
-}
-
 std::string_view view(char const* data, size_t len) {
     return data ? std::string_view(data, len) : std::string_view();
 }
@@ -197,123 +175,6 @@ void bind_instance(::Zenject::DiContainer* container, T value) {
     container->Bind<T>()->FromInstance(value)->AsCached();
 }
 
-}  // namespace
-
-// ---- MainThreadExecutor -------------------------------------------------------
-
-// The il2cpp object that owns a Rust executor. It lives as long as the container
-// it is bound into, and is injectable like any other binding.
-DECLARE_CLASS_CODEGEN_INTERFACES(LapizRs, MainThreadExecutor, System::Object, ::Zenject::ITickable*,
-                                 ::System::IDisposable*) {
-public:
-    DECLARE_DEFAULT_CTOR();
-    DECLARE_SIMPLE_DTOR();
-    DECLARE_OVERRIDE_METHOD_MATCH(void, Tick, &::Zenject::ITickable::Tick);
-    DECLARE_OVERRIDE_METHOD_MATCH(void, Dispose, &::System::IDisposable::Dispose);
-
-public:  // The macros above end in a private section.
-    std::shared_ptr<Owned<LapizExecutor>> executor;
-};
-
-void LapizRs::MainThreadExecutor::Tick() { executor->cb.tick(executor->cb.user_data); }
-void LapizRs::MainThreadExecutor::Dispose() { executor->cb.close(executor->cb.user_data); }
-
-// DEFINE_TYPE, but with a different class name in each mod. Every mod links its
-// own copy of this shim, and custom-types looks classes up by name across the
-// whole process, so a fixed name would find whichever mod registered first.
-namespace {
-using ExecutorRegistration = LapizRs::MainThreadExecutor::___TypeRegistration;
-
-struct UniqueExecutorRegistration : ExecutorRegistration {
-    char const* name() const override {
-        // This object's address differs between loaded libraries.
-        static std::string const unique =
-            "MainThreadExecutor_" + std::to_string(reinterpret_cast<uintptr_t>(this));
-        return unique.c_str();
-    }
-};
-}  // namespace
-
-custom_types::TypeRegistration* ExecutorRegistration::instance;
-char* ExecutorRegistration::st_fields;
-Il2CppClass* ExecutorRegistration::klass_ptr;
-bool ExecutorRegistration::init = false;
-size_t ExecutorRegistration::size() const { return sizeof(LapizRs::MainThreadExecutor); }
-static UniqueExecutorRegistration executor_registration;
-
-// ---- player loop --------------------------------------------------------------
-
-namespace {
-using UnityEngine::LowLevel::PlayerLoopSystem;
-
-// Stops the GC while C++ stores objects in other objects without the write
-// barriers that an incremental collection relies on.
-class GcPause {
-    bool const paused = !i2c::functions::gc_is_disabled();
-
-public:
-    GcPause() {
-        if (paused) i2c::functions::gc_disable();
-    }
-    GcPause(GcPause const&) = delete;
-    ~GcPause() {
-        if (paused) i2c::functions::gc_enable();
-    }
-};
-
-bool is_step(PlayerLoopSystem const& system, Il2CppClass const* type) {
-    return system.type && i2c::functions::class_from_system_type(
-                              reinterpret_cast<Il2CppReflectionType*>(system.type)) == type;
-}
-
-// Inserts a call to `step` after `anchor`, a direct child of one of the phases in
-// `loop`, unless this mod has one there already.
-void insert_after(PlayerLoopSystem& loop, Il2CppClass const* anchor, void (*step)()) {
-    // Profilers show the type. It is also how this mod finds its own steps.
-    auto* own_type = ExecutorRegistration::klass_ptr;
-    for (auto& phase : loop.subSystemList) {
-        auto systems = phase.subSystemList;
-        if (!systems) continue;
-        for (size_t i = 0; i < systems.size(); i++) {
-            if (!is_step(systems[i], anchor)) continue;
-            // Another mod may have put something in between.
-            for (auto& system : systems) {
-                if (is_step(system, own_type)) return;
-            }
-            std::function<void()> call = step;
-            // Unity calls the last two if they are not null, and the default
-            // constructor leaves them uninitialized.
-            PlayerLoopSystem added(
-                reinterpret_cast<System::Type*>(i2c::get_system_type(own_type)),
-                /*subSystemList=*/nullptr,
-                custom_types::MakeDelegate<UnityEngine::LowLevel::PlayerLoopSystem_UpdateFunction*>(call),
-                /*updateFunction=*/System::IntPtr(nullptr),
-                /*loopConditionFunction=*/System::IntPtr(nullptr));
-
-            ArrayW<PlayerLoopSystem> longer(systems.size() + 1);
-            std::copy_n(systems.begin(), i + 1, longer.begin());
-            longer[i + 1] = added;
-            std::copy(systems.begin() + i + 1, systems.end(), longer.begin() + i + 2);
-            phase.subSystemList = longer;
-            return;
-        }
-    }
-    throw std::runtime_error(std::string("the player loop has no ") + anchor->name);
-}
-}  // namespace
-
-// ---- coroutines ---------------------------------------------------------------
-
-namespace {
-// Each step polls the Rust future once. Destroying the frame drops it.
-custom_types::Helpers::Coroutine run_future(std::shared_ptr<Owned<LapizEnumerator>> owned) {
-    Il2CppObject* current = nullptr;
-    while (owned->cb.move_next(owned->cb.user_data, &current)) {
-        // custom-types passes yielded values on as plain objects, so `current`
-        // need not be an IEnumerator.
-        co_yield as<System::Collections::IEnumerator>(current);
-    }
-}
 }  // namespace
 
 extern "C" {
@@ -646,83 +507,6 @@ LapizInjectedSlot* lapiz_injected_slot_new(void) {
 Il2CppObject* lapiz_injected_slot_get(const LapizInjectedSlot* slot) {
     if (!slot) return nullptr;
     return reinterpret_cast<const safe_ptr<Il2CppObject*>*>(slot)->unchecked_ptr();
-}
-
-// ---- async ------------------------------------------------------------------
-
-bool lapiz_executor_install(LapizDiContainer* container, LapizExecutor executor) {
-    return guarded(false, [&] {
-        auto owned = own(executor);
-        if (!require(container, "container")) return false;
-        register_custom_types();
-        auto* object = LapizRs::MainThreadExecutor::New_ctor();
-        object->executor = std::move(owned);
-        as<::Zenject::DiContainer>(container)
-            ->BindInterfacesAndSelfTo<LapizRs::MainThreadExecutor*>()
-            ->FromInstance(object)
-            ->AsCached()
-            ->NonLazy();
-        return true;
-    });
-}
-
-bool lapiz_player_loop_install(void (*fixed_update)(void), void (*end_of_frame)(void)) {
-    return guarded(false, [&] {
-        namespace Phases = UnityEngine::PlayerLoop;
-        register_custom_types();
-        GcPause pause;
-        // A copy, so nothing changes until SetPlayerLoop.
-        auto loop = UnityEngine::LowLevel::PlayerLoop::GetCurrentPlayerLoop();
-        if (!loop.subSystemList) throw std::runtime_error("the player loop is empty");
-        insert_after(loop, i2c::class_of<Phases::FixedUpdate_ScriptRunDelayedFixedFrameRate>(), fixed_update);
-        insert_after(loop, i2c::class_of<Phases::PostLateUpdate_PlayerSendFrameComplete>(), end_of_frame);
-        UnityEngine::LowLevel::PlayerLoop::SetPlayerLoop(loop);
-        return true;
-    });
-}
-
-LapizMainThreadExecutor* lapiz_executor_resolve(LapizDiContainer* container) {
-    return guarded<LapizMainThreadExecutor*>(nullptr, [&]() -> LapizMainThreadExecutor* {
-        if (!require(container, "container")) return nullptr;
-        register_custom_types();
-        auto* zenject = as<::Zenject::DiContainer>(container);
-        if (!zenject->HasBinding<LapizRs::MainThreadExecutor*>()) return nullptr;
-        return as<LapizMainThreadExecutor>(zenject->Resolve<LapizRs::MainThreadExecutor*>());
-    });
-}
-
-const Il2CppClass* lapiz_executor_class(void) {
-    return guarded<const Il2CppClass*>(nullptr, [] {
-        register_custom_types();
-        return ExecutorRegistration::klass_ptr;
-    });
-}
-
-const LapizTaskQueue* lapiz_executor_queue(const LapizMainThreadExecutor* executor) {
-    return as<LapizRs::MainThreadExecutor const>(executor)->executor->cb.user_data;
-}
-
-bool lapiz_task_on_completed(LapizTask* task, LapizTaskContinuation continuation) {
-    return guarded(false, [&] {
-        std::function<void()> resume = [owned = own(continuation)] { owned->cb.invoke(owned->cb.user_data); };
-        if (!require(task, "task")) return false;
-        register_custom_types();
-        // What `await task.ConfigureAwait(false)` does: resume on any thread,
-        // without capturing the caller's context.
-        System::Runtime::CompilerServices::TaskAwaiter::OnCompletedInternal(
-            as<System::Threading::Tasks::Task>(task),
-            custom_types::MakeDelegate<System::Action*>(resume),
-            /*continueOnCapturedContext=*/false,
-            /*flowExecutionContext=*/false);
-        return true;
-    });
-}
-
-LapizIEnumerator* lapiz_enumerator_new(LapizEnumerator enumerator) {
-    return guarded<LapizIEnumerator*>(nullptr, [&] {
-        auto coroutine = custom_types::Helpers::CoroutineHelper::New(run_future(own(enumerator)));
-        return as<LapizIEnumerator>(static_cast<System::Collections::IEnumerator*>(coroutine));
-    });
 }
 
 }  // extern "C"

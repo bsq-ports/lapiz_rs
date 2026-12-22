@@ -125,7 +125,7 @@ async fn free_unused_assets() -> Result<()> {
 
     // Such as the `IEnumerator` of one of the game's coroutines. This one is
     // Rust, and would work just as well as an argument to a C# method.
-    log_frame_time().into_ienumerator()?.as_coroutine().await?;
+    log_frame_time().into_ienumerator().as_coroutine().await?;
 
     // Likewise a C# `Task<int>`, which a hook could return to the game. Without
     // an executor it runs right here, as far as its first `.await`. If Unity

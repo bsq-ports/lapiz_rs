@@ -403,7 +403,7 @@ pub fn expand(args: HookArgs, mut item: ItemFn) -> syn::Result<TokenStream> {
             /// Finds and checks the target, then binds the hook into `container`.
             pub fn install(
                 &'static self,
-                container: &mut #lapiz::zenject::DiContainer,
+                container: &mut #lapiz::bs_cordl::Zenject::DiContainer,
             ) -> #lapiz::Result<#lapiz::affinity::HookHandle> {
                 self.builder()?.install(container)
             }

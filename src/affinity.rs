@@ -45,7 +45,8 @@ use std::{
 
 use libil2cpp::{Gc, Il2CppClass, Il2CppObject, MethodInfo, RefType};
 
-use crate::{Result, class, lapiz_raw as raw, zenject::DiContainer};
+use crate::{Result, class, lapiz_raw as raw};
+use bs_cordl::Zenject::DiContainer;
 
 /// What an affinity hook replaces.
 #[derive(Debug, Clone, Copy)]
@@ -477,7 +478,7 @@ mod tests {
             AddThenDoubleHook::builder_for;
         let _: fn(
             &'static UnitReturnHook,
-            &mut crate::zenject::DiContainer,
+            &mut bs_cordl::Zenject::DiContainer,
         ) -> crate::Result<super::HookHandle> = UnitReturnHook::install;
         let _: fn(&InstanceMethodHook, &mut Il2CppObject, bool) -> bool = InstanceMethodHook::original;
     }

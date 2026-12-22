@@ -1,9 +1,28 @@
 //! Async Rust on the Unity main thread, and C# `Task`s as Rust futures.
 //!
-//! * [`UnityExecutor`] runs futures on the main thread. It is bound into a Zenject
-//!   container, which polls it every frame and cancels its tasks when disposed.
-//!   Reach it by resolving it from a container, or by injecting a
-//!   [`MainThreadExecutor`] into an affinity hook.
+//! Two runtimes run futures on the main thread:
+//!
+//! ```text
+//!  installer runtime                       player-loop runtime (like UniTask)
+//!  UnityExecutor::install(container)       PlayerLoopExecutor::install() in `load`
+//!        │                                       │
+//!  Zenject ticks it (ITickable)            Unity calls its steps every frame
+//!  container disposed ─► tasks cancelled   runs for as long as the game
+//!  reach it: container or injection        reach it: PlayerLoopExecutor::get()
+//! ```
+//!
+//! * [`UnityExecutor`] is bound into a Zenject container, which polls it every
+//!   frame and cancels its tasks when disposed. Reach it by resolving it from a
+//!   container, or by injecting a [`MainThreadExecutor`] into an affinity hook.
+//! * [`PlayerLoopExecutor`] adds steps to Unity's player loop and needs no
+//!   container. Installing it also sets up [`wait_for_end_of_frame`] and
+//!   [`wait_for_fixed_update`], which tasks of either executor can await.
+//!
+//! Both rely on il2cpp types that the Merge qmod creates from a manifest that
+//! your mod ships: see the README.
+//!
+//! Also:
+//!
 //! * [`TaskExt::as_task`] turns a C# `Task` or `ValueTask`, with or without a
 //!   result, into a future: `task.as_task().await?`. C# wakes it when the task completes, so it works
 //!   on any runtime.
@@ -56,15 +75,18 @@
 pub(crate) mod csharp;
 pub(crate) mod executor;
 mod ext;
-mod player_loop;
+mod join_handle;
+pub(crate) mod player_loop;
 mod promise;
+pub(crate) mod queue;
 #[cfg(feature = "tokio")]
 mod tokio;
 
 pub use csharp::{CSharpTask, CSharpTaskResult, sleep};
-pub use executor::{UnityExecutor, JoinHandle, MainThreadExecutor};
+pub use executor::{MainThreadExecutor, UnityExecutor};
+pub use join_handle::JoinHandle;
 pub use ext::TaskExt;
-pub use player_loop::{wait_for_end_of_frame, wait_for_fixed_update};
+pub use player_loop::{PlayerLoopExecutor, wait_for_end_of_frame, wait_for_fixed_update};
 pub use promise::{IntoIl2CppTask, TaskOutput};
 
 #[cfg(feature = "tokio")]

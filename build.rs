@@ -27,6 +27,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     generate_bindings(&manifest, &out)?;
+    println!("cargo:rerun-if-env-changed=LAPIZ_RS_CODE_FILE");
+    let code_file = env::var("LAPIZ_RS_CODE_FILE").ok();
+    let namespace = code_file.as_deref().map_or_else(|| BASE_NAMESPACE.to_owned(), mod_namespace);
+    println!("cargo:rustc-env=LAPIZ_RS_NAMESPACE={namespace}");
+    if env::var_os("CARGO_FEATURE_ASYNC").is_some() {
+        emit_merge_manifests(&manifest, &out, code_file.as_deref(), &namespace)?;
+    }
 
     let is_android = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
     if cfg!(feature = "link") && is_android {
@@ -35,6 +42,126 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         link(&toolchain)?;
     }
     Ok(())
+}
+
+/// The namespace that lapiz_rs's `merge_type!` blocks declare.
+const BASE_NAMESPACE: &str = "LapizRs";
+
+/// The namespace of lapiz_rs's types in the mod built as `library`:
+/// `LapizRs.mymod` for `libmymod.so`.
+fn mod_namespace(library: &str) -> String {
+    format!("{BASE_NAMESPACE}.{}", stem(library))
+}
+
+/// `mymod` for `libmymod.so`.
+fn stem(library: &str) -> &str {
+    let name = library.strip_suffix(".so").unwrap_or(library);
+    name.strip_prefix("lib").unwrap_or(name)
+}
+
+/// Files with `merge_type!` blocks. Only these rerun the build script, which
+/// would otherwise recompile the shim after every edit.
+const MERGE_SOURCES: &[&str] =
+    &["src/managed.rs", "src/task/executor.rs", "src/coroutine/enumerator.rs"];
+
+/// Examples that use `async`, and so need lapiz_rs's types at run time.
+const ASYNC_EXAMPLES: &[&str] = &["async_tasks", "coroutines"];
+
+/// Writes the manifest of lapiz_rs's `merge_type!`s (see src/managed.rs),
+/// renamed for the mod named by `LAPIZ_RS_CODE_FILE`, and for the examples,
+/// with the namespace that build.rs also gives the crate as
+/// `LAPIZ_RS_NAMESPACE`.
+///
+/// ```text
+///  merge_type! ── mergegen ──> merge/lapiz_rs.json                 namespace LapizRs
+///                  rename ───> merge/mymod.lapiz_rs.json           namespace LapizRs.mymod
+///                              (LAPIZ_RS_CODE_FILE=libmymod.so)    codeFile  libmymod.so
+/// ```
+///
+/// Every mod links its own copy of lapiz_rs, and two mods cannot declare the
+/// same type, so each gets its own namespace. The examples share one build of
+/// lapiz_rs, and so one namespace: load one at a time. The mod's copy also goes to
+/// `LAPIZ_RS_MANIFEST_DIR` if that is set, and its path reaches the mod's own
+/// build script as `DEP_LAPIZ_MERGE_MANIFEST`.
+fn emit_merge_manifests(
+    manifest: &Path,
+    out: &Path,
+    code_file: Option<&str>,
+    namespace: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for file in MERGE_SOURCES {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    println!("cargo:rerun-if-env-changed=LAPIZ_RS_MANIFEST_DIR");
+    let dir = out.join("merge");
+    let emitted = mergegen::scan::emit(manifest, &dir, None).map_err(|errors| errors.join("\n"))?;
+    for warning in &emitted.warnings {
+        println!("cargo:warning=mergegen: {warning}");
+    }
+    let [generic] = emitted.files.as_slice() else {
+        return Err(format!("mergegen wrote {} manifests, not one", emitted.files.len()).into());
+    };
+    let generic: serde_json::Value = serde_json::from_str(&fs::read_to_string(generic)?)?;
+
+    if let Some(code_file) = code_file {
+        let path = write_mod_manifest(&generic, code_file, namespace, &dir)?;
+        println!("cargo:merge_manifest={}", path.display());
+        if let Some(copy_to) = env::var_os("LAPIZ_RS_MANIFEST_DIR") {
+            write_mod_manifest(&generic, code_file, namespace, Path::new(&copy_to))?;
+        }
+    }
+    let examples = dir.join("examples");
+    for example in ASYNC_EXAMPLES {
+        write_mod_manifest(&generic, &format!("lib{example}.so"), namespace, &examples)?;
+    }
+    Ok(())
+}
+
+/// Writes `generic`, moved into `namespace`, for the mod built as `code_file`
+/// into `dir`.
+fn write_mod_manifest(
+    generic: &serde_json::Value,
+    code_file: &str,
+    namespace: &str,
+    dir: &Path,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let mut manifest = generic.clone();
+    rename(&mut manifest, namespace);
+    // One assembly per mod too, named like its namespace.
+    manifest["assemblyName"] = namespace.into();
+    manifest["codeFile"] = code_file.into();
+    fs::create_dir_all(dir)?;
+    let path = dir.join(format!("{}.lapiz_rs.json", stem(code_file)));
+    let contents = serde_json::to_string_pretty(&manifest)?;
+    // Leave the file alone when nothing changed, so that it does not look new.
+    if fs::read_to_string(&path).ok().as_deref() != Some(contents.as_str()) {
+        fs::write(&path, contents)?;
+    }
+    Ok(path)
+}
+
+/// Moves every declaration and every reference to one into `namespace`: type
+/// namespaces, and type names such as `LapizRs.Callback`.
+fn rename(value: &mut serde_json::Value, namespace: &str) {
+    use serde_json::Value;
+    let base = BASE_NAMESPACE;
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map.iter_mut() {
+                match (key.as_str(), &mut *value) {
+                    ("namespace", Value::String(s)) if s == base => *s = namespace.to_owned(),
+                    _ => rename(value, namespace),
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| rename(item, namespace)),
+        Value::String(s) => {
+            if let Some(rest) = s.strip_prefix(base).and_then(|rest| rest.strip_prefix('.')) {
+                *s = format!("{namespace}.{rest}");
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Runs bindgen over the shim's C header. The header is plain C and only
@@ -47,45 +174,23 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
         .allowlist_function("lapiz_.*|AutoRegister")
         .allowlist_type("Lapiz.*|Il2Cpp.*")
         .allowlist_var("LAPIZ_.*")
-        // il2cpp types come from quest-hook-rs's libil2cpp, and the Zenject
-        // types from crate::zenject, instead of opaque bindgen structs. All of
-        // them are #[repr(C)]/#[repr(transparent)] over the C layouts.
+        // il2cpp types come from quest-hook-rs's libil2cpp, the Zenject types
+        // from bs_cordl, and the callbacks (Rust values that the shim only
+        // passes back) from crate::callback, instead of opaque bindgen structs.
+        // All are pointees only. `ImportedNames` drops their `Lapiz` prefix.
         .blocklist_type(
-            "Il2CppClass|Il2CppObject|Il2CppArray|Il2CppReflectionType|MethodInfo\
-             |LapizDiContainer|LapizSceneDecoratorContext|LapizInjectContext|LapizFromBinder\
-             |LapizScopeConcreteIdArgConditionCopyNonLazyBinder\
-             |LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder\
-             |LapizGameObjectCreationParameters\
-             |LapizTask|LapizMainThreadExecutor|LapizTaskQueue|LapizTaskSignal\
-             |LapizIEnumerator|LapizEnumeratorState\
-             |LapizInstallFn|LapizMutateFn|LapizInstantiatedFn|LapizSaberFactoryFn|LapizRedecorateFn",
+            format!(
+                "Il2CppClass|Il2CppObject|Il2CppArray|Il2CppReflectionType|MethodInfo|Lapiz({}|{})",
+                IMPORTED_ZENJECT.join("|"),
+                IMPORTED_CALLBACKS.join("|")
+            ),
         )
         .raw_line("pub use ::libil2cpp::{Il2CppClass, Il2CppObject, Il2CppReflectionType, MethodInfo};")
         .raw_line("/// `System.Object[]`, as Lapiz's `ArrayW<System::Object*>`.")
         .raw_line("pub type Il2CppArray = ::libil2cpp::Il2CppArray<::libil2cpp::Il2CppObject>;")
-        .raw_line(
-            "pub use crate::zenject::{DiContainer as LapizDiContainer, \
-             SceneDecoratorContext as LapizSceneDecoratorContext, InjectContext as LapizInjectContext, \
-             FromBinder as LapizFromBinder, \
-             ScopeConcreteIdArgConditionCopyNonLazyBinder as LapizScopeConcreteIdArgConditionCopyNonLazyBinder, \
-             NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder as \
-             LapizNameTransformScopeConcreteIdArgConditionCopyNonLazyBinder, \
-             GameObjectCreationParameters as LapizGameObjectCreationParameters};",
-        )
-        .raw_line("pub use ::bs_cordl::System::Threading::Tasks::Task as LapizTask;")
-        .raw_line("pub use ::bs_cordl::System::Collections::IEnumerator as LapizIEnumerator;")
-        // Rust values that the shim only passes back, so that both sides use
-        // typed pointers instead of void*.
-        .raw_line(
-            "pub use crate::callback::{InstallFn as LapizInstallFn, MutateFn as LapizMutateFn, \
-             InstantiatedFn as LapizInstantiatedFn, SaberFactoryFn as LapizSaberFactoryFn, \
-             RedecorateFn as LapizRedecorateFn};",
-        )
-        .raw_line(
-            "pub use crate::{coroutine::enumerator::State as LapizEnumeratorState, \
-             task::csharp::Signal as LapizTaskSignal, \
-             task::executor::{MainThreadExecutor as LapizMainThreadExecutor, Queue as LapizTaskQueue}};",
-        )
+        .raw_line(format!("pub use bs_cordl::Zenject::{{{}}};", IMPORTED_ZENJECT.join(", ")))
+        .raw_line(format!("pub use crate::callback::{{{}}};", IMPORTED_CALLBACKS.join(", ")))
+        .parse_callbacks(Box::new(ImportedNames))
         .prepend_enum_name(false)
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
 
@@ -99,6 +204,36 @@ fn generate_bindings(manifest: &Path, out: &Path) -> Result<(), Box<dyn std::err
     fs::create_dir_all(&dir)?;
     builder.generate()?.write_to_file(dir.join("bindings.rs"))?;
     Ok(())
+}
+
+/// The shim's `LapizDiContainer` and friends, which the bindings import from
+/// bs_cordl as `Zenject::DiContainer` and so on.
+const IMPORTED_ZENJECT: &[&str] = &[
+    "DiContainer",
+    "SceneDecoratorContext",
+    "InjectContext",
+    "FromBinder",
+    "ScopeConcreteIdArgConditionCopyNonLazyBinder",
+    "NameTransformScopeConcreteIdArgConditionCopyNonLazyBinder",
+    "GameObjectCreationParameters",
+];
+
+/// The shim's `LapizInstallFn` and friends, from crate::callback.
+const IMPORTED_CALLBACKS: &[&str] = &["InstallFn", "MutateFn", "InstantiatedFn", "SaberFactoryFn", "RedecorateFn"];
+
+fn is_imported(name: &str) -> bool {
+    IMPORTED_ZENJECT.contains(&name) || IMPORTED_CALLBACKS.contains(&name)
+}
+
+/// Names the shim's imported types as the Rust types they are.
+#[derive(Debug)]
+struct ImportedNames;
+
+impl bindgen::callbacks::ParseCallbacks for ImportedNames {
+    fn item_name(&self, item: bindgen::callbacks::ItemInfo) -> Option<String> {
+        let name = item.name.strip_prefix("Lapiz")?;
+        is_imported(name).then(|| name.to_owned())
+    }
 }
 
 /// Include paths and flags that qpm2 computed for the restored packages.

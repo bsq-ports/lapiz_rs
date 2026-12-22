@@ -15,7 +15,6 @@ use std::{
     future::{Future, poll_fn},
     marker::PhantomData,
     pin::Pin,
-    ptr::NonNull,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
@@ -128,8 +127,8 @@ impl TaskOutput<NoValue> for () {
         Ok(true)
     }
 
-    fn task(task: NonNullGc<Task_1<bool>>) -> NonNullGc<Task> {
-        NonNull::from(task).cast::<Task>().into()
+    fn task(mut task: NonNullGc<Task_1<bool>>) -> NonNullGc<Task> {
+        NonNullGc::from_mut(&mut task)
     }
 }
 
@@ -202,13 +201,13 @@ where
     T: Type + Argument + Returned,
 {
     fn new() -> Result<Self> {
-        let source = TaskCompletionSource_1::New_0().map_err(Error::from)?;
+        let source = TaskCompletionSource_1::New_0()?;
         Ok(Self(Some(source.into())))
     }
 
     fn task(&self) -> Result<NonNullGc<Task_1<T>>> {
         let mut source = self.0.as_ref().expect("the promise is unused").as_weak();
-        let task = source.get_Task().map_err(Error::from)?;
+        let task = source.get_Task()?;
         NonNullGc::new(task).ok_or_else(|| Error::new("the TaskCompletionSource has no task"))
     }
 

@@ -3,7 +3,6 @@
 use std::{
     future::Future,
     pin::Pin,
-    ptr::NonNull,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,11 +12,14 @@ use std::{
 };
 
 use atomic_waker::AtomicWaker;
-use bs_cordl::System::Threading::Tasks::{Task, Task_1};
+use bs_cordl::System::{
+    Runtime::CompilerServices::TaskAwaiter,
+    Threading::Tasks::{Task, Task_1},
+};
 use libil2cpp::{Argument, NonNullGc, Returned, SafePtr, Type};
 
 use super::TaskExt;
-use crate::{Error, Result, lapiz_raw as raw};
+use crate::{Error, Result, managed};
 
 /// A [`Future`] over a C# `Task`. Usually made by [`TaskExt::as_task`].
 ///
@@ -135,7 +137,7 @@ where
         let this = self.get_mut();
         let mut task = this.task.as_ref().map_err(Clone::clone)?.as_weak();
         // Every `Task<TResult>` is a `Task`.
-        let base = NonNullGc::from(NonNull::from(task).cast::<Task>());
+        let base = NonNullGc::<Task>::from_mut(&mut task);
         ready!(this.completion.poll(base, cx))?;
         Poll::Ready(task.get_Result().map_err(Error::from))
     }
@@ -149,7 +151,7 @@ struct Completion(Option<Arc<Signal>>);
 
 /// Set by the C# continuation.
 #[derive(Debug, Default)]
-pub struct Signal {
+struct Signal {
     completed: AtomicBool,
     waker: AtomicWaker,
 }
@@ -164,7 +166,7 @@ impl Completion {
             if !signal.completed.load(Ordering::Acquire) {
                 return Poll::Pending;
             }
-        } else if !task.get_IsCompleted().map_err(Error::from)? {
+        } else if !task.get_IsCompleted()? {
             let signal = Arc::new(Signal::default());
             signal.waker.register(cx.waker());
             // Also signals if the task has completed since the check above.
@@ -173,10 +175,10 @@ impl Completion {
             return Poll::Pending;
         }
 
-        if !task.get_IsCompletedSuccessfully().map_err(Error::from)? {
+        if !task.get_IsCompletedSuccessfully()? {
             // Like C#'s `await`, this throws the exception of a failed task.
             let result = task.GetAwaiter().and_then(|mut awaiter| awaiter.GetResult());
-            result.map_err(Error::from)?;
+            result?;
         }
         Poll::Ready(Ok(()))
     }
@@ -185,20 +187,12 @@ impl Completion {
 /// Asks C# to set `signal` when `task` completes, on whichever thread
 /// completes it.
 fn signal_on_completion(task: NonNullGc<Task>, signal: Arc<Signal>) -> Result<()> {
-    // SAFETY, for both: the shim passes the pointer from `Arc::into_raw`, and
-    // calls `drop_signal` once, last.
-    unsafe extern "C" fn complete(signal: *const Signal) {
-        let signal = unsafe { &*signal };
+    // The continuation is a C# delegate that sets the signal and wakes the waker.
+    let continuation = managed::action(move || {
         signal.completed.store(true, Ordering::Release);
         signal.waker.wake();
-    }
-    unsafe extern "C" fn drop_signal(signal: *const Signal) {
-        drop(unsafe { Arc::from_raw(signal) });
-    }
-    let continuation = raw::LapizTaskContinuation {
-        invoke: Some(complete),
-        user_data: Arc::into_raw(signal),
-        drop: Some(drop_signal),
-    };
-    raw::safe::task_on_completed(task, continuation)
+    })?;
+    // What `await task.ConfigureAwait(false)` does: resume on any thread,
+    // without capturing the caller's context.
+    TaskAwaiter::OnCompletedInternal(task.into(), continuation, false, false).map_err(Error::from)
 }
